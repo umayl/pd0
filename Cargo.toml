@@ -6,6 +6,7 @@ rust-version = "1.77"
 description = "P/D/0: a deterministic, integer-conserving 2D lattice primitive"
 repository = "https://github.com/umayl/pd0"
 readme = "README.md"
+license = "MIT"
 
 [dependencies]
 

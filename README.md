@@ -1,5 +1,6 @@
-**Author:** Oladapo Oyelaja  
-**Date:** 19 December 2026  
+**Author:** Oladapo Oyelaja
+
+**Date:** 19 December 2026
 
 # pd0
 
