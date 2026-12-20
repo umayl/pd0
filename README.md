@@ -17,7 +17,7 @@ What follows is the resulting primitive: `PD0Lattice` (**Perception / Determinat
 `pd0` is a Rust library for streams of scalar observations. Use `Forecaster` when the observations are in their original units, or `PD0Lattice` when you already have normalized inputs. The crate uses only the Rust standard library, including in its tests; Python is only needed to rerun the reference.
 
 ```sh
-cargo add --git https://github.com/umayl/pd0 pd0
+cargo add --git https://github.com/umayl/pd0 --tag v0.2.0 pd0
 ```
 
 ```rust
@@ -53,6 +53,27 @@ In the example, observing `42.0` establishes both bounds at `42.0`. The predicti
 * **`use_d`** selects the readout used for forecasting and feedback. Running a separate `Forecaster` with `use_d = false` is not the same experiment as reading `r_pred` from a run with `use_d = true`: a different forecast can change the next update.
 
 For already normalized inputs, `PD0Lattice::step_event(u, u_hat, check)` accepts `u` and an optional prediction on `[0, 1]`. Use `check = true` to check invariants during updates. For a finite slice of raw observations, `run_pd0` returns the sequence of predictions and the final lattice. The public API is in [src/lib.rs](src/lib.rs).
+
+### I.B. Preview without committing an observation
+
+`peek(x, check)` simulates the same event as `observe(x, check)`, but on a clone. It returns an `Observation` with the same prediction and normalized input, plus the simulated settle count `k`, the change in cell-held mass (`energy_delta`), the change in reservoir mass (`reservoir_delta`), and two pre-event flags:
+
+* **`anchor_hit`** is true if the input's highest-stimulus column contains an existing anchor.
+* **`moat_hit`** is true if any cell in that column is currently defended by an existing anchor. The check uses this input's stimulus and the lattice's pre-event `unlocked` state.
+
+The hit flags are independent and can both be true. The mass changes satisfy `energy_delta + reservoir_delta == Q` for a successful event. The original forecaster's bounds and lattice remain unchanged. This preview clones the lattice and performs a full simulated event, so it is intended for inspection or decision-making, not as a cheaper alternative to `observe`.
+
+```rust
+let preview = model.peek(70.0, true)?;
+println!(
+    "prediction={:?}, settle={}, anchor={}, moat={}",
+    preview.pred, preview.k, preview.anchor_hit, preview.moat_hit
+);
+let actual = model.observe(70.0, true)?;
+assert_eq!(preview, actual);
+```
+
+`Forecast` remains as a type alias for `Observation`, so existing code that names the return type `Forecast` can keep doing so.
 
 ## II. Mechanism
 
@@ -114,7 +135,7 @@ These are *prescribed structural constants*, not fitted values.
 
 ## IV. Verified results (Rust)
 
-Measured with `cargo test --release -- --nocapture` on `x86_64-pc-windows-msvc`, rustc 1.99.1. The repository has no commit yet; these results are from the uncommitted working tree. Rust values below are printed next to the frozen Python reference values.
+The behavioral and benchmark values below were measured with `cargo test --release -- --nocapture` on `x86_64-pc-windows-msvc`, rustc 1.99.1, at `pd0 v0.1.0` (`9fe92cddba7af24c8569afec4457e63b6393470b`). Rust values are printed next to the frozen Python reference values. The `peek` API added in v0.2.0 is validated separately by the release test suite.
 
 ### IV.A. Behavioral suites
 

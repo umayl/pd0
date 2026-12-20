@@ -222,6 +222,76 @@ fn pow_regressions_and_public_errors() {
 }
 
 #[test]
+fn peek_matches_observe_without_mutating_the_forecaster() {
+    let xs = changepoint_env(100).0;
+    let mut model = Forecaster::new(16, true).unwrap();
+    for &x in &xs[..12] {
+        model.observe(x, true).unwrap();
+    }
+
+    let side = model.lattice().side();
+    let (low, high) = model.bounds().unwrap();
+    let input_for_column = |column: usize| low + model.lattice().mu()[column] * (high - low);
+    let anchor = model
+        .lattice()
+        .anchors()
+        .iter()
+        .position(|&value| value)
+        .expect("training stream should establish an anchor");
+    let locked_anchor = model
+        .lattice()
+        .anchors()
+        .iter()
+        .zip(model.lattice().unlocked())
+        .position(|(&anchor, &unlocked)| anchor && !unlocked)
+        .expect("training stream should establish a locked anchor");
+    let moat_column = model
+        .lattice()
+        .neighbors(locked_anchor)
+        .iter()
+        .map(|&cell| cell % side)
+        .next()
+        .expect("anchor must have a neighbor");
+
+    for (name, x, expect_anchor, expect_moat) in [
+        ("anchor", input_for_column(anchor % side), Some(true), None),
+        ("moat", input_for_column(moat_column), None, Some(true)),
+    ] {
+        let before_state = full_state_fingerprint(model.lattice());
+        let before_bounds = model.bounds();
+        let before_forecast = model.forecast().unwrap();
+        let mut observed_model = model.clone();
+
+        let peeked = model.peek(x, true).unwrap();
+        assert_eq!(full_state_fingerprint(model.lattice()), before_state);
+        assert_eq!(model.bounds(), before_bounds);
+        assert_eq!(model.forecast().unwrap(), before_forecast);
+
+        let observed = observed_model.observe(x, true).unwrap();
+        assert_eq!(peeked, observed, "{name} peek differs from observe");
+        assert_eq!(peeked.k, observed_model.lattice().last_settle());
+        assert_eq!(
+            peeked.energy_delta + peeked.reservoir_delta,
+            Q,
+            "{name} event mass delta"
+        );
+        if let Some(expected) = expect_anchor {
+            assert_eq!(peeked.anchor_hit, expected, "{name} anchor hit");
+        }
+        if let Some(expected) = expect_moat {
+            assert_eq!(peeked.moat_hit, expected, "{name} moat hit");
+        }
+    }
+
+    let before_state = full_state_fingerprint(model.lattice());
+    assert_eq!(
+        model.peek(f64::INFINITY, true),
+        Err(Pd0Error::NonFinite(f64::INFINITY))
+    );
+    assert_eq!(full_state_fingerprint(model.lattice()), before_state);
+}
+
+#[test]
 fn geometry_readout_routing_attention_and_pressure_invariants() {
     let m = PD0Lattice::new(3).unwrap();
     assert_eq!(m.neighbors(0), &[3, 1]);

@@ -256,13 +256,31 @@ pub struct Forecaster {
     high: Option<f64>,
 }
 
+/// The prediction and diagnostics for one observed or previewed input.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Forecast {
+pub struct Observation {
+    /// Prediction in the input's original units, computed before processing it.
     pub pred: Option<f64>,
+    /// Receptivity-only prediction in original units, when structural readout is enabled.
     pub r_pred: Option<f64>,
+    /// Normalized pre-observation prediction.
     pub u_hat: f64,
+    /// Normalized input actually processed by the lattice.
     pub u: f64,
+    /// Number of settle passes for this event.
+    pub k: u32,
+    /// Change in mass held by cells during this event.
+    pub energy_delta: i64,
+    /// Change in reservoir mass during this event.
+    pub reservoir_delta: i64,
+    /// Whether a highest-stimulus cell contains an anchor before the event.
+    pub anchor_hit: bool,
+    /// Whether a highest-stimulus cell is defended by an anchor before the event.
+    pub moat_hit: bool,
 }
+
+/// Backwards-compatible name for [`Observation`].
+pub type Forecast = Observation;
 
 impl Forecaster {
     pub fn new(side: usize, use_d: bool) -> Result<Self, Pd0Error> {
@@ -283,7 +301,35 @@ impl Forecaster {
         }
     }
 
-    pub fn observe(&mut self, x: f64, check: bool) -> Result<Forecast, Pd0Error> {
+    fn input_hits(&self, u: f64) -> (bool, bool) {
+        let stimulus = self.lattice.stimulus(u);
+        let mut peak = stimulus[0];
+        for &value in &stimulus[1..] {
+            if value > peak {
+                peak = value;
+            }
+        }
+
+        let mut anchor_hit = false;
+        let mut moat_hit = false;
+        for (j, &value) in stimulus.iter().enumerate() {
+            if value != peak {
+                continue;
+            }
+            anchor_hit |= self.lattice.anchor[j];
+            moat_hit |= self.lattice.nbrs[j].iter().any(|&i| {
+                self.lattice.anchor[i] && !(self.lattice.unlocked[i] && stimulus[j] > stimulus[i])
+            });
+        }
+        (anchor_hit, moat_hit)
+    }
+
+    pub fn peek(&self, x: f64, check: bool) -> Result<Observation, Pd0Error> {
+        let mut simulation = self.clone();
+        simulation.observe(x, check)
+    }
+
+    pub fn observe(&mut self, x: f64, check: bool) -> Result<Observation, Pd0Error> {
         if !x.is_finite() {
             return Err(Pd0Error::NonFinite(x));
         }
@@ -318,12 +364,21 @@ impl Forecaster {
         } else {
             0.5
         };
+        let (anchor_hit, moat_hit) = self.input_hits(u);
+        let energy_before: i64 = self.lattice.d.iter().sum();
+        let reservoir_before = self.lattice.reservoir;
         self.lattice.step_event(u, Some(u_hat), check)?;
-        Ok(Forecast {
+        let energy_after: i64 = self.lattice.d.iter().sum();
+        Ok(Observation {
             pred,
             r_pred,
             u_hat,
             u,
+            k: self.lattice.last_settle,
+            energy_delta: energy_after - energy_before,
+            reservoir_delta: self.lattice.reservoir - reservoir_before,
+            anchor_hit,
+            moat_hit,
         })
     }
 
