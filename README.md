@@ -17,7 +17,7 @@ What follows is the resulting primitive: `PD0Lattice` (**Perception / Determinat
 `pd0` is a Rust library for streams of scalar observations. Use `Forecaster` when the observations are in their original units, or `PD0Lattice` when you already have normalized inputs. The crate uses only the Rust standard library, including in its tests; Python is only needed to rerun the reference.
 
 ```sh
-cargo add --git https://github.com/umayl/pd0 --tag v0.2.0 pd0
+cargo add --git https://github.com/umayl/pd0 --tag v0.2.1 pd0
 ```
 
 ```rust
@@ -135,7 +135,7 @@ These are *prescribed structural constants*, not fitted values.
 
 ## IV. Verified results (Rust)
 
-The behavioral and benchmark values below were measured with `cargo test --release -- --nocapture` on `x86_64-pc-windows-msvc`, rustc 1.99.1, at `pd0 v0.1.0` (`9fe92cddba7af24c8569afec4457e63b6393470b`). Rust values are printed next to the frozen Python reference values. The `peek` API added in v0.2.0 is validated separately by the release test suite.
+The behavioral and benchmark values below were measured with `cargo test --release -- --nocapture` on `x86_64-pc-windows-msvc`, rustc 1.99.1, at `pd0 v0.1.0` (`9fe92cddba7af24c8569afec4457e63b6393470b`). Rust values are printed next to the frozen Python reference values. The `peek` API added in v0.2.0 is validated separately by the release test suite. The v0.2.1 speedups (shared stimulus and readout work, a cached next prediction, selection instead of sorting in allocation, and an exactness-checked compensated sum ahead of `fsum`) are bit-exact: every frozen value below is unchanged.
 
 ### IV.A. Behavioral suites
 

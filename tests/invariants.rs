@@ -222,6 +222,88 @@ fn pow_regressions_and_public_errors() {
 }
 
 #[test]
+fn fsum_terms_matches_fsum_bit_for_bit() {
+    let mut state = 0x9e3779b97f4a7c15u64;
+    let mut next = move || {
+        state = state.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    };
+    let half_ulp = |a: f64| (f64::from_bits(a.abs().to_bits() + 1) - a.abs()) / 2.0;
+    let mut checked = 0usize;
+    for case in 0..400_000u64 {
+        let n = 1 + (next() % 72) as usize;
+        let spread = [2, 8, 60, 200][(case % 4) as usize] as i64;
+        let negative = [0, 0, 3, 50][((case / 4) % 4) as usize];
+        let mut xs: Vec<f64> = (0..n)
+            .map(|_| {
+                let mantissa = 1.0 + (next() >> 11) as f64 / (1u64 << 53) as f64;
+                let exponent = (next() % (2 * spread as u64 + 1)) as i64 - spread;
+                let sign = if (next() % 100) < negative { -1.0 } else { 1.0 };
+                sign * mantissa * 2f64.powi(exponent as i32)
+            })
+            .collect();
+        if case % 7 == 6 {
+            for x in &mut xs {
+                *x =
+                    ((next() % (1 << 21)) as f64 - (1 << 20) as f64) * 2f64.powi(spread as i32 / 4);
+            }
+        }
+        let sum = numeric::fsum(xs.iter().copied());
+        match case % 5 {
+            1 if sum != 0.0 => xs.push(half_ulp(sum).copysign(sum)),
+            2 if sum != 0.0 => {
+                let tiny = half_ulp(half_ulp(sum)) * 2f64.powi(-((next() % 40) as i32));
+                xs.push(half_ulp(sum).copysign(sum));
+                xs.push(if next() % 2 == 0 { tiny } else { -tiny });
+            }
+            3 => {
+                let copy = xs.clone();
+                xs.extend(copy.iter().map(|x| -x));
+                xs.push(f64::from_bits(1 + next() % 1000));
+            }
+            4 if n > 1 => xs[1] = -xs[0] * (1.0 + f64::EPSILON * (next() % 4) as f64),
+            _ => {}
+        }
+        let expected = numeric::fsum(xs.iter().copied()).to_bits();
+        let actual = numeric::fsum_terms(xs.len(), |k| xs[k]).to_bits();
+        assert_eq!(actual, expected, "fsum_terms differs on {xs:?}");
+        checked += 1;
+    }
+    assert_eq!(numeric::fsum_terms(0, |_| 1.0).to_bits(), 0f64.to_bits());
+    assert_eq!(numeric::fsum_terms(1, |_| -0.0).to_bits(), 0f64.to_bits());
+    let infinite = [f64::INFINITY, 1.0];
+    assert_eq!(
+        numeric::fsum_terms(2, |k| infinite[k]).to_bits(),
+        numeric::fsum(infinite).to_bits()
+    );
+    println!("fsum_terms matched fsum on {checked} vectors");
+}
+
+#[test]
+fn cached_readouts_match_direct_readouts() {
+    let xs = changepoint_env(100).0;
+    for side in [4, 8, 16] {
+        for use_d in [true, false] {
+            let mut model = Forecaster::new(side, use_d).unwrap();
+            for &x in &xs {
+                let lattice = model.lattice().clone();
+                let scaled = |u: f64| model.bounds().map(|(low, high)| low + u * (high - low));
+                let expected_pred = scaled(lattice.readout(use_d).unwrap());
+                let expected_r_pred = scaled(lattice.readout(false).unwrap());
+                assert_eq!(model.forecast().unwrap(), expected_pred);
+                let observed = model.observe(x, false).unwrap();
+                assert_eq!(observed.pred, expected_pred);
+                assert_eq!(observed.r_pred, expected_r_pred);
+                assert_eq!(observed.u_hat, lattice.readout(use_d).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
 fn peek_matches_observe_without_mutating_the_forecaster() {
     let xs = changepoint_env(100).0;
     let mut model = Forecaster::new(16, true).unwrap();

@@ -149,10 +149,12 @@ impl PD0Lattice {
 
     pub fn stimulus(&self, u: f64) -> Vec<f64> {
         let s2 = 2.0 * numeric::py_pow(SIGMA_S, 2.0);
-        self.mu
+        // `mu` depends only on the column, so one row determines every cell.
+        let row: Vec<f64> = self.mu[..self.side]
             .iter()
             .map(|&m| (-numeric::py_pow(u - m, 2.0) / s2).exp())
-            .collect()
+            .collect();
+        (0..self.cells()).map(|i| row[i % self.side]).collect()
     }
 
     pub fn defends(&self, i: usize, j: usize) -> bool {
@@ -161,12 +163,44 @@ impl PD0Lattice {
 
     pub fn readout(&self, use_d: bool) -> Result<f64, Pd0Error> {
         let structural = use_d && self.d.iter().any(|&value| value != 0);
-        let mut support = Vec::new();
-        for i in 0..self.cells() {
-            if !structural || self.d[i] != 0 {
-                support.push(i);
-            }
+        let support: Vec<usize> = (0..self.cells())
+            .filter(|&i| !structural || self.d[i] != 0)
+            .collect();
+        let scale = self.readout_scale(&support)?;
+        let squares: Vec<f64> = support
+            .iter()
+            .map(|&i| numeric::py_pow(self.r[i] / scale, 2.0))
+            .collect();
+        Ok(self.weighted_mean(&support, structural, &squares))
+    }
+
+    /// `(readout(true), readout(false))`; when both supports share a scale, the
+    /// squared receptivities are computed once.
+    fn readouts(&self) -> (Result<f64, Pd0Error>, Result<f64, Pd0Error>) {
+        if self.d.iter().all(|&value| value == 0) {
+            let value = self.readout(false);
+            return (value.clone(), value);
         }
+        let all: Vec<usize> = (0..self.cells()).collect();
+        let occupied: Vec<usize> = all.iter().copied().filter(|&i| self.d[i] != 0).collect();
+        match (self.readout_scale(&occupied), self.readout_scale(&all)) {
+            (Ok(occupied_scale), Ok(scale)) if occupied_scale == scale => {
+                let squares: Vec<f64> = self
+                    .r
+                    .iter()
+                    .map(|&r| numeric::py_pow(r / scale, 2.0))
+                    .collect();
+                let picked: Vec<f64> = occupied.iter().map(|&i| squares[i]).collect();
+                (
+                    Ok(self.weighted_mean(&occupied, true, &picked)),
+                    Ok(self.weighted_mean(&all, false, &squares)),
+                )
+            }
+            _ => (self.readout(true), self.readout(false)),
+        }
+    }
+
+    fn readout_scale(&self, support: &[usize]) -> Result<f64, Pd0Error> {
         let mut scale = self.r[support[0]];
         for &i in &support[1..] {
             if self.r[i] > scale {
@@ -176,15 +210,20 @@ impl PD0Lattice {
         if scale == 0.0 {
             return Err(Pd0Error::NoReceptivity);
         }
-        let weights = support.iter().map(|&i| {
-            let mass = if structural { self.d[i] as f64 } else { 1.0 };
-            mass * numeric::py_pow(self.r[i] / scale, 2.0)
-        });
-        let coords = support.iter().map(|&i| {
-            let mass = if structural { self.d[i] as f64 } else { 1.0 };
-            mass * numeric::py_pow(self.r[i] / scale, 2.0) * self.mu[i]
-        });
-        Ok(numeric::fsum(coords) / numeric::fsum(weights))
+        Ok(scale)
+    }
+
+    fn weighted_mean(&self, support: &[usize], structural: bool, squares: &[f64]) -> f64 {
+        let weights: Vec<f64> = support
+            .iter()
+            .zip(squares)
+            .map(|(&i, &square)| {
+                let mass = if structural { self.d[i] as f64 } else { 1.0 };
+                mass * square
+            })
+            .collect();
+        let coords = numeric::fsum_terms(weights.len(), |k| weights[k] * self.mu[support[k]]);
+        coords / numeric::fsum_terms(weights.len(), |k| weights[k])
     }
 
     pub fn step_event(&mut self, u: f64, u_hat: Option<f64>, check: bool) -> Result<(), Pd0Error> {
@@ -254,6 +293,10 @@ pub struct Forecaster {
     use_d: bool,
     low: Option<f64>,
     high: Option<f64>,
+    /// `lattice.readout(use_d)` of the current state, computed once after each event.
+    next_u_hat: Option<f64>,
+    /// `lattice.readout(false)` of the current state, kept only when `use_d` is set.
+    next_r_only: Option<f64>,
 }
 
 /// The prediction and diagnostics for one observed or previewed input.
@@ -289,20 +332,26 @@ impl Forecaster {
             use_d,
             low: None,
             high: None,
+            next_u_hat: None,
+            next_r_only: None,
         })
+    }
+
+    fn u_hat(&self) -> Result<f64, Pd0Error> {
+        match self.next_u_hat {
+            Some(u_hat) => Ok(u_hat),
+            None => self.lattice.readout(self.use_d),
+        }
     }
 
     pub fn forecast(&self) -> Result<Option<f64>, Pd0Error> {
         match (self.low, self.high) {
-            (Some(low), Some(high)) => {
-                Ok(Some(low + self.lattice.readout(self.use_d)? * (high - low)))
-            }
+            (Some(low), Some(high)) => Ok(Some(low + self.u_hat()? * (high - low))),
             _ => Ok(None),
         }
     }
 
-    fn input_hits(&self, u: f64) -> (bool, bool) {
-        let stimulus = self.lattice.stimulus(u);
+    fn input_hits(&self, stimulus: &[f64]) -> (bool, bool) {
         let mut peak = stimulus[0];
         for &value in &stimulus[1..] {
             if value > peak {
@@ -326,18 +375,23 @@ impl Forecaster {
 
     pub fn peek(&self, x: f64, check: bool) -> Result<Observation, Pd0Error> {
         let mut simulation = self.clone();
-        simulation.observe(x, check)
+        simulation.advance(x, check, false)
     }
 
     pub fn observe(&mut self, x: f64, check: bool) -> Result<Observation, Pd0Error> {
+        self.advance(x, check, true)
+    }
+
+    fn advance(&mut self, x: f64, check: bool, cache: bool) -> Result<Observation, Pd0Error> {
         if !x.is_finite() {
             return Err(Pd0Error::NonFinite(x));
         }
-        let u_hat = self.lattice.readout(self.use_d)?;
-        let r_only = if self.use_d {
-            self.lattice.readout(false)?
-        } else {
-            u_hat
+        let u_hat = self.u_hat()?;
+        self.next_u_hat = None;
+        let r_only = match (self.use_d, self.next_r_only.take()) {
+            (true, Some(r_only)) => r_only,
+            (true, None) => self.lattice.readout(false)?,
+            (false, _) => u_hat,
         };
         let pred = match (self.low, self.high) {
             (Some(low), Some(high)) => Some(low + u_hat * (high - low)),
@@ -364,11 +418,21 @@ impl Forecaster {
         } else {
             0.5
         };
-        let (anchor_hit, moat_hit) = self.input_hits(u);
+        let sensory = self.lattice.stimulus(u);
+        let (anchor_hit, moat_hit) = self.input_hits(&sensory);
         let energy_before: i64 = self.lattice.d.iter().sum();
         let reservoir_before = self.lattice.reservoir;
-        self.lattice.step_event(u, Some(u_hat), check)?;
+        internals::step_with_stimulus(&mut self.lattice, u, u_hat, sensory, check, &mut |_| {})?;
         let energy_after: i64 = self.lattice.d.iter().sum();
+        if cache {
+            if self.use_d {
+                let (u_hat, r_only) = self.lattice.readouts();
+                self.next_u_hat = u_hat.ok();
+                self.next_r_only = r_only.ok();
+            } else {
+                self.next_u_hat = self.lattice.readout(false).ok();
+            }
+        }
         Ok(Observation {
             pred,
             r_pred,
@@ -429,26 +493,29 @@ pub mod numeric {
         if total <= 0 || sum <= 0.0 {
             return vec![0; weights.len()];
         }
-        let raw: Vec<f64> = weights
-            .iter()
-            .map(|&weight| total as f64 * weight / sum)
-            .collect();
-        let mut base: Vec<i64> = raw.iter().map(|&value| value as i64).collect();
-        let fractions: Vec<f64> = raw
-            .iter()
-            .zip(&base)
-            .map(|(&value, &integer)| value - integer as f64)
-            .collect();
+        let mut base = Vec::with_capacity(weights.len());
+        let mut fractions = Vec::with_capacity(weights.len());
+        for &weight in weights {
+            let value = total as f64 * weight / sum;
+            let integer = value as i64;
+            base.push(integer);
+            fractions.push(value - integer as f64);
+        }
         let remainder = total - base.iter().sum::<i64>();
         if remainder >= 0 {
+            // Only membership in the first `remainder` places matters, and the
+            // index tie-break makes the order strict, so selection matches a full sort.
+            let take = (remainder as usize).min(weights.len());
             let mut order: Vec<usize> = (0..weights.len()).collect();
-            order.sort_by(|&a, &b| {
-                fractions[b]
-                    .partial_cmp(&fractions[a])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.cmp(&b))
-            });
-            for &i in order.iter().take(remainder as usize) {
+            if take > 0 && take < order.len() {
+                order.select_nth_unstable_by(take - 1, |&a, &b| {
+                    fractions[b]
+                        .partial_cmp(&fractions[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+            for &i in &order[..take] {
                 base[i] += 1;
             }
         } else {
@@ -530,6 +597,48 @@ pub mod numeric {
             }
         }
         hi
+    }
+
+    /// Returns `fsum((0..n).map(term))` bit for bit; `term` must be pure.
+    ///
+    /// A compensated pass (TwoSum with a running error term) is returned only
+    /// when its error bound puts the exact sum strictly inside the rounding
+    /// interval of its candidate, where every correctly rounded sum, `fsum`
+    /// included, gives that candidate. Otherwise this falls back to `fsum`.
+    pub fn fsum_terms<F: Fn(usize) -> f64>(n: usize, term: F) -> f64 {
+        const UNIT_SQUARED: f64 = 1.0 / (1u128 << 106) as f64;
+        const SMALLEST: f64 = 1.0 / (1u128 << 100) as f64 / (1u128 << 100) as f64;
+        const LARGEST: f64 = (1u128 << 100) as f64 * (1u128 << 100) as f64;
+        if (1..=1 << 20).contains(&n) {
+            let (mut s, mut c, mut magnitude) = (0.0f64, 0.0f64, 0.0f64);
+            for k in 0..n {
+                let x = term(k);
+                let t = s + x;
+                let z = t - s;
+                c += (s - (t - z)) + (x - z);
+                s = t;
+                magnitude += x.abs();
+            }
+            // Excludes non-finite terms, overflow, and underflow of the bound below.
+            if (SMALLEST..=LARGEST).contains(&magnitude) {
+                let r = s + c;
+                let z = r - s;
+                let d = (s - (r - z)) + (c - z);
+                if r != 0.0 {
+                    let a = r.abs();
+                    let up = f64::from_bits(a.to_bits() + 1) - a;
+                    let down = a - f64::from_bits(a.to_bits() - 1);
+                    let margin = 0.5 * up.min(down) - d.abs();
+                    // |exact - (s + c)| <= n^2 u^2 sum|x| (1 + 1e-6); the factor 4 covers
+                    // that slack and the roundings of `bound`, `magnitude`, and `margin`.
+                    let bound = 4.0 * n as f64 * n as f64 * UNIT_SQUARED * magnitude;
+                    if 2.0 * bound < margin {
+                        return r;
+                    }
+                }
+            }
+        }
+        fsum((0..n).map(term))
     }
 
     pub fn py_pow(x: f64, y: f64) -> f64 {
@@ -747,7 +856,7 @@ pub mod internals {
     }
 
     pub fn curiosity(m: &mut PD0Lattice, s: &[f64]) {
-        let previous = m.r.clone();
+        let previous = &m.r;
         let mut updated = Vec::with_capacity(m.cells());
         for i in 0..m.cells() {
             if m.anchor[i] {
@@ -776,10 +885,22 @@ pub mod internals {
             Some(value) => value,
             None => m.readout(true)?,
         };
+        let sensory = m.stimulus(u);
+        step_with_stimulus(m, u, u_hat, sensory, check, after_erode)
+    }
+
+    /// Runs one event with `sensory == m.stimulus(u)` already computed by the caller.
+    pub(crate) fn step_with_stimulus(
+        m: &mut PD0Lattice,
+        u: f64,
+        u_hat: f64,
+        sensory: Vec<f64>,
+        check: bool,
+        after_erode: &mut dyn FnMut(&PD0Lattice),
+    ) -> Result<(), Pd0Error> {
         if !(0.0 <= u && u <= 1.0 && 0.0 <= u_hat && u_hat <= 1.0) {
             return Err(Pd0Error::OutOfRange { u, u_hat });
         }
-        let sensory = m.stimulus(u);
         m.s.clone_from(&sensory);
         inject(m, &sensory, (u - u_hat).abs());
         if check {
