@@ -1,0 +1,15 @@
+[package]
+name = "pd0"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+description = "P/D/0: a deterministic, integer-conserving 2D lattice primitive"
+repository = "https://github.com/umayl/pd0"
+readme = "README.md"
+
+[dependencies]
+
+[dev-dependencies]
+
+[profile.release]
+overflow-checks = true

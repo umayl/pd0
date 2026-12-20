@@ -1,0 +1,761 @@
+use std::fmt;
+
+pub const Q: i64 = 1 << 30;
+pub const BETA_C: f64 = 0.122;
+pub const GAMMA: f64 = 2.0;
+pub const EPS: f64 = 0.05;
+pub const SIGMA_S: f64 = 1.0 / 16.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pd0Error {
+    InvalidSide(usize),
+    OutOfRange { u: f64, u_hat: f64 },
+    NonFinite(f64),
+    NoReceptivity,
+    Invariant(&'static str),
+}
+
+impl fmt::Display for Pd0Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSide(side) => write!(f, "invalid lattice side: {side}"),
+            Self::OutOfRange { u, u_hat } => {
+                write!(f, "u ({u}) and u_hat ({u_hat}) must be in [0, 1]")
+            }
+            Self::NonFinite(x) => write!(f, "observation is not finite: {x}"),
+            Self::NoReceptivity => write!(f, "no receptivity on the readout support"),
+            Self::Invariant(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for Pd0Error {}
+
+#[derive(Debug, Clone)]
+pub struct PD0Lattice {
+    side: usize,
+    mu: Vec<f64>,
+    nbrs: Vec<Vec<usize>>,
+    d: Vec<i64>,
+    r: Vec<f64>,
+    anchor: Vec<bool>,
+    pi: Vec<i64>,
+    s: Vec<f64>,
+    unlocked: Vec<bool>,
+    reservoir: i64,
+    injected: i64,
+    last_settle: u32,
+    total_settle: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateBytes {
+    pub learned: usize,
+    pub persistent: usize,
+    pub transient: usize,
+    pub geometry: usize,
+}
+
+impl PD0Lattice {
+    pub fn new(side: usize) -> Result<Self, Pd0Error> {
+        if side < 2 {
+            return Err(Pd0Error::InvalidSide(side));
+        }
+        let n = side * side;
+        let mu = (0..n)
+            .map(|i| (i % side) as f64 / (side - 1) as f64)
+            .collect();
+        let mut nbrs = Vec::with_capacity(n);
+        for i in 0..n {
+            let (row, col) = (i / side, i % side);
+            let mut neighbors = Vec::with_capacity(4);
+            if row > 0 {
+                neighbors.push((row - 1) * side + col);
+            }
+            if row + 1 < side {
+                neighbors.push((row + 1) * side + col);
+            }
+            if col > 0 {
+                neighbors.push(row * side + col - 1);
+            }
+            if col + 1 < side {
+                neighbors.push(row * side + col + 1);
+            }
+            nbrs.push(neighbors);
+        }
+        Ok(Self {
+            side,
+            mu,
+            nbrs,
+            d: vec![0; n],
+            r: vec![1.0 / n as f64; n],
+            anchor: vec![false; n],
+            pi: vec![0; n],
+            s: vec![0.0; n],
+            unlocked: vec![false; n],
+            reservoir: 0,
+            injected: 0,
+            last_settle: 0,
+            total_settle: 0,
+        })
+    }
+
+    pub fn side(&self) -> usize {
+        self.side
+    }
+    pub fn cells(&self) -> usize {
+        self.d.len()
+    }
+    pub fn mu(&self) -> &[f64] {
+        &self.mu
+    }
+    pub fn neighbors(&self, i: usize) -> &[usize] {
+        &self.nbrs[i]
+    }
+    pub fn d(&self) -> &[i64] {
+        &self.d
+    }
+    pub fn r(&self) -> &[f64] {
+        &self.r
+    }
+    pub fn anchors(&self) -> &[bool] {
+        &self.anchor
+    }
+    pub fn pressure(&self) -> &[i64] {
+        &self.pi
+    }
+    pub fn sensory(&self) -> &[f64] {
+        &self.s
+    }
+    pub fn unlocked(&self) -> &[bool] {
+        &self.unlocked
+    }
+    pub fn reservoir(&self) -> i64 {
+        self.reservoir
+    }
+    /// Cumulative injected quanta; the `i64` counter overflows after about 8.6 billion events.
+    pub fn injected(&self) -> i64 {
+        self.injected
+    }
+    pub fn anchor_count(&self) -> usize {
+        self.anchor.iter().filter(|&&value| value).count()
+    }
+    pub fn last_settle(&self) -> u32 {
+        self.last_settle
+    }
+    pub fn total_settle(&self) -> u64 {
+        self.total_settle
+    }
+
+    pub fn stimulus(&self, u: f64) -> Vec<f64> {
+        let s2 = 2.0 * numeric::py_pow(SIGMA_S, 2.0);
+        self.mu
+            .iter()
+            .map(|&m| (-numeric::py_pow(u - m, 2.0) / s2).exp())
+            .collect()
+    }
+
+    pub fn defends(&self, i: usize, j: usize) -> bool {
+        self.anchor[i] && !(self.unlocked[i] && self.s[j] > self.s[i])
+    }
+
+    pub fn readout(&self, use_d: bool) -> Result<f64, Pd0Error> {
+        let structural = use_d && self.d.iter().any(|&value| value != 0);
+        let mut support = Vec::new();
+        for i in 0..self.cells() {
+            if !structural || self.d[i] != 0 {
+                support.push(i);
+            }
+        }
+        let mut scale = self.r[support[0]];
+        for &i in &support[1..] {
+            if self.r[i] > scale {
+                scale = self.r[i];
+            }
+        }
+        if scale == 0.0 {
+            return Err(Pd0Error::NoReceptivity);
+        }
+        let weights = support.iter().map(|&i| {
+            let mass = if structural { self.d[i] as f64 } else { 1.0 };
+            mass * numeric::py_pow(self.r[i] / scale, 2.0)
+        });
+        let coords = support.iter().map(|&i| {
+            let mass = if structural { self.d[i] as f64 } else { 1.0 };
+            mass * numeric::py_pow(self.r[i] / scale, 2.0) * self.mu[i]
+        });
+        Ok(numeric::fsum(coords) / numeric::fsum(weights))
+    }
+
+    pub fn step_event(&mut self, u: f64, u_hat: Option<f64>, check: bool) -> Result<(), Pd0Error> {
+        internals::step_event_observed(self, u, u_hat, check, &mut |_| {})
+    }
+
+    pub fn check(&self, settled: bool) -> Result<(), Pd0Error> {
+        let mass: i64 = self.d.iter().copied().sum();
+        if mass + self.reservoir != self.injected {
+            return Err(Pd0Error::Invariant("mass not conserved"));
+        }
+        if self.reservoir < 0 {
+            return Err(Pd0Error::Invariant("invalid reservoir"));
+        }
+        if self.d.iter().any(|&value| !(0..=Q).contains(&value)) {
+            return Err(Pd0Error::Invariant("invalid D"));
+        }
+        if self.pi.iter().any(|&value| value < 0) {
+            return Err(Pd0Error::Invariant("invalid pressure"));
+        }
+        if self.anchor_count() > (self.cells() + 1) / 2 {
+            return Err(Pd0Error::Invariant("anchor cap exceeded"));
+        }
+        for i in 0..self.cells() {
+            if self.anchor[i] {
+                if self.nbrs[i].iter().any(|&j| self.anchor[j]) {
+                    return Err(Pd0Error::Invariant("adjacent anchors"));
+                }
+                if settled {
+                    if self.d[i] != Q {
+                        return Err(Pd0Error::Invariant("unsaturated anchor"));
+                    }
+                    if self.nbrs[i]
+                        .iter()
+                        .any(|&j| self.defends(i, j) && self.d[j] != 0)
+                    {
+                        return Err(Pd0Error::Invariant("occupied moat"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn state_bytes(&self) -> StateBytes {
+        let learned = self.cells() * (std::mem::size_of::<i64>() + std::mem::size_of::<f64>());
+        let persistent = learned
+            + self.cells() * (std::mem::size_of::<i64>() + 2 * std::mem::size_of::<bool>())
+            + 2 * std::mem::size_of::<i64>()
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<u64>();
+        let transient = self.cells() * std::mem::size_of::<f64>();
+        let geometry = self.cells() * std::mem::size_of::<f64>()
+            + self.nbrs.iter().map(Vec::len).sum::<usize>() * std::mem::size_of::<usize>();
+        StateBytes {
+            learned,
+            persistent,
+            transient,
+            geometry,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Forecaster {
+    lattice: PD0Lattice,
+    use_d: bool,
+    low: Option<f64>,
+    high: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Forecast {
+    pub pred: Option<f64>,
+    pub r_pred: Option<f64>,
+    pub u_hat: f64,
+    pub u: f64,
+}
+
+impl Forecaster {
+    pub fn new(side: usize, use_d: bool) -> Result<Self, Pd0Error> {
+        Ok(Self {
+            lattice: PD0Lattice::new(side)?,
+            use_d,
+            low: None,
+            high: None,
+        })
+    }
+
+    pub fn forecast(&self) -> Result<Option<f64>, Pd0Error> {
+        match (self.low, self.high) {
+            (Some(low), Some(high)) => {
+                Ok(Some(low + self.lattice.readout(self.use_d)? * (high - low)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn observe(&mut self, x: f64, check: bool) -> Result<Forecast, Pd0Error> {
+        if !x.is_finite() {
+            return Err(Pd0Error::NonFinite(x));
+        }
+        let u_hat = self.lattice.readout(self.use_d)?;
+        let r_only = if self.use_d {
+            self.lattice.readout(false)?
+        } else {
+            u_hat
+        };
+        let pred = match (self.low, self.high) {
+            (Some(low), Some(high)) => Some(low + u_hat * (high - low)),
+            _ => None,
+        };
+        let r_pred = match (self.low, self.high) {
+            (Some(low), Some(high)) => Some(low + r_only * (high - low)),
+            _ => None,
+        };
+        self.low = Some(match self.low {
+            Some(low) if x < low => x,
+            Some(low) => low,
+            None => x,
+        });
+        self.high = Some(match self.high {
+            Some(high) if x > high => x,
+            Some(high) => high,
+            None => x,
+        });
+        let low = self.low.unwrap();
+        let high = self.high.unwrap();
+        let u = if high > low {
+            (x - low) / (high - low)
+        } else {
+            0.5
+        };
+        self.lattice.step_event(u, Some(u_hat), check)?;
+        Ok(Forecast {
+            pred,
+            r_pred,
+            u_hat,
+            u,
+        })
+    }
+
+    pub fn lattice(&self) -> &PD0Lattice {
+        &self.lattice
+    }
+    pub fn bounds(&self) -> Option<(f64, f64)> {
+        Some((self.low?, self.high?))
+    }
+    pub fn use_d(&self) -> bool {
+        self.use_d
+    }
+}
+
+pub fn run_pd0(
+    xs: &[f64],
+    side: usize,
+    use_d: bool,
+    check: bool,
+) -> Result<(Vec<Option<f64>>, PD0Lattice), Pd0Error> {
+    let mut forecaster = Forecaster::new(side, use_d)?;
+    let mut preds = Vec::with_capacity(xs.len());
+    for &x in xs {
+        preds.push(forecaster.observe(x, check)?.pred);
+    }
+    Ok((preds, forecaster.lattice))
+}
+
+pub mod numeric {
+    pub fn allocate_int(total: i64, weights: &[i64]) -> Vec<i64> {
+        let sum: i128 = weights.iter().map(|&value| value as i128).sum();
+        if total <= 0 || sum <= 0 {
+            return vec![0; weights.len()];
+        }
+        let mut base = Vec::with_capacity(weights.len());
+        let mut fractions = Vec::with_capacity(weights.len());
+        for &weight in weights {
+            let product = total as i128 * weight as i128;
+            base.push((product / sum) as i64);
+            fractions.push(product % sum);
+        }
+        adjust(total, &mut base, fractions, |a, b| a.cmp(&b));
+        base
+    }
+
+    pub fn allocate_f64(total: i64, weights: &[f64]) -> Vec<i64> {
+        let sum = weights.iter().fold(0.0, |acc, &value| acc + value);
+        if total <= 0 || sum <= 0.0 {
+            return vec![0; weights.len()];
+        }
+        let raw: Vec<f64> = weights
+            .iter()
+            .map(|&weight| total as f64 * weight / sum)
+            .collect();
+        let mut base: Vec<i64> = raw.iter().map(|&value| value as i64).collect();
+        let fractions: Vec<f64> = raw
+            .iter()
+            .zip(&base)
+            .map(|(&value, &integer)| value - integer as f64)
+            .collect();
+        let remainder = total - base.iter().sum::<i64>();
+        if remainder >= 0 {
+            let mut order: Vec<usize> = (0..weights.len()).collect();
+            order.sort_by(|&a, &b| {
+                fractions[b]
+                    .partial_cmp(&fractions[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+            for &i in order.iter().take(remainder as usize) {
+                base[i] += 1;
+            }
+        } else {
+            let mut order: Vec<usize> = (0..weights.len()).collect();
+            order.sort_by(|&a, &b| base[b].cmp(&base[a]).then_with(|| a.cmp(&b)));
+            for &i in order.iter().take((-remainder) as usize) {
+                base[i] -= 1;
+            }
+        }
+        base
+    }
+
+    fn adjust<T, F>(total: i64, base: &mut [i64], fractions: Vec<T>, compare: F)
+    where
+        F: Fn(&T, &T) -> std::cmp::Ordering,
+    {
+        let remainder = total - base.iter().sum::<i64>();
+        let mut order: Vec<usize> = (0..base.len()).collect();
+        order.sort_by(|&a, &b| compare(&fractions[b], &fractions[a]).then_with(|| a.cmp(&b)));
+        if remainder >= 0 {
+            for &i in order.iter().take(remainder as usize) {
+                base[i] += 1;
+            }
+        } else {
+            order.sort_by(|&a, &b| base[b].cmp(&base[a]).then_with(|| a.cmp(&b)));
+            for &i in order.iter().take((-remainder) as usize) {
+                base[i] -= 1;
+            }
+        }
+    }
+
+    pub fn fsum<I: IntoIterator<Item = f64>>(values: I) -> f64 {
+        let mut partials: Vec<f64> = Vec::new();
+        for mut x in values {
+            let mut i = 0;
+            for j in 0..partials.len() {
+                let mut y = partials[j];
+                if x.abs() < y.abs() {
+                    std::mem::swap(&mut x, &mut y);
+                }
+                let hi = x + y;
+                let lo = y - (hi - x);
+                if lo != 0.0 {
+                    partials[i] = lo;
+                    i += 1;
+                }
+                x = hi;
+            }
+            partials.truncate(i);
+            if x != 0.0 {
+                partials.push(x);
+            }
+        }
+        let mut n = partials.len();
+        let mut hi = 0.0;
+        if n != 0 {
+            n -= 1;
+            hi = partials[n];
+            let mut lo = 0.0;
+            while n > 0 {
+                let x = hi;
+                n -= 1;
+                let y = partials[n];
+                hi = x + y;
+                let yr = hi - x;
+                lo = y - yr;
+                if lo != 0.0 {
+                    break;
+                }
+            }
+            if n > 0 && ((lo < 0.0 && partials[n - 1] < 0.0) || (lo > 0.0 && partials[n - 1] > 0.0))
+            {
+                let y = lo * 2.0;
+                let x = hi + y;
+                let yr = x - hi;
+                if y == yr {
+                    hi = x;
+                }
+            }
+        }
+        hi
+    }
+
+    pub fn py_pow(x: f64, y: f64) -> f64 {
+        if y == 0.0 {
+            return 1.0;
+        }
+        let odd = y.fract() == 0.0 && (y / 2.0).fract() != 0.0;
+        if x == 0.0 {
+            return if odd { x } else { 0.0 };
+        }
+        let (mut value, mut negate) = (x, false);
+        if value < 0.0 {
+            value = -value;
+            negate = odd;
+        }
+        if value == 1.0 {
+            return if negate { -1.0 } else { 1.0 };
+        }
+        let result = value.powf(std::hint::black_box(y));
+        if negate {
+            -result
+        } else {
+            result
+        }
+    }
+
+    pub fn surprise_bonus(reservoir: i64, surprise: f64) -> i64 {
+        if surprise == 0.0 {
+            return 0;
+        }
+        let bits = surprise.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        let fraction = bits & ((1u64 << 52) - 1);
+        let (mantissa, power) = if exponent == 0 {
+            (fraction as i128, -1074)
+        } else {
+            ((fraction | (1u64 << 52)) as i128, exponent - 1075)
+        };
+        if -power >= 127 {
+            return 0;
+        }
+        if power >= 0 {
+            return ((reservoir as i128 * mantissa) << power) as i64;
+        }
+        ((reservoir as i128 * mantissa) >> (-power)) as i64
+    }
+}
+
+#[doc(hidden)]
+pub mod internals {
+    use super::{numeric, PD0Lattice, Pd0Error, Q};
+
+    pub struct RawMut<'a> {
+        pub d: &'a mut [i64],
+        pub r: &'a mut [f64],
+        pub anchor: &'a mut [bool],
+        pub pi: &'a mut [i64],
+        pub s: &'a mut [f64],
+        pub unlocked: &'a mut [bool],
+        pub reservoir: &'a mut i64,
+        pub injected: &'a mut i64,
+    }
+
+    pub fn raw_mut(m: &mut PD0Lattice) -> RawMut<'_> {
+        RawMut {
+            d: &mut m.d,
+            r: &mut m.r,
+            anchor: &mut m.anchor,
+            pi: &mut m.pi,
+            s: &mut m.s,
+            unlocked: &mut m.unlocked,
+            reservoir: &mut m.reservoir,
+            injected: &mut m.injected,
+        }
+    }
+
+    pub fn update_pressure(m: &mut PD0Lattice, sensory: &[i64]) -> Vec<bool> {
+        let mut blocked = vec![false; m.cells()];
+        for i in 0..m.cells() {
+            if !m.anchor[i] || m.unlocked[i] {
+                continue;
+            }
+            for &j in &m.nbrs[i] {
+                blocked[j] = true;
+            }
+            let mut strongest = i64::MIN;
+            for &j in &m.nbrs[i] {
+                if m.mu[j] != m.mu[i] && sensory[j] > strongest {
+                    strongest = sensory[j];
+                }
+            }
+            m.pi[i] = (m.pi[i] + strongest - sensory[i]).max(0);
+        }
+        blocked
+    }
+
+    pub fn inject(m: &mut PD0Lattice, s: &[f64], surprise: f64) -> Vec<i64> {
+        let blocked = update_pressure(m, &numeric::allocate_f64(Q, s));
+        let mut base = Vec::with_capacity(m.cells());
+        let mut winner = None;
+        let mut best = 0.0;
+        for i in 0..m.cells() {
+            let x = m.d[i] as f64 / Q as f64;
+            let incident = numeric::py_pow(x + super::EPS * m.r[i], super::GAMMA) * s[i];
+            let w = incident * (1.0 - x * x);
+            base.push(if m.anchor[i] && !m.unlocked[i] {
+                incident
+            } else {
+                w
+            });
+            if w > best && !blocked[i] && !m.anchor[i] {
+                winner = Some(i);
+                best = w;
+            }
+        }
+        let mut inj = numeric::allocate_f64(Q, &base);
+        let mut bonus = 0;
+        if let Some(i) = winner {
+            bonus = numeric::surprise_bonus(m.reservoir, surprise);
+            m.reservoir -= bonus;
+            inj[i] += bonus;
+        }
+        m.injected += Q;
+        let mut accepted_sum = 0;
+        for i in 0..m.cells() {
+            inj[i] = if blocked[i] {
+                0
+            } else {
+                inj[i].min(Q - m.d[i])
+            };
+            m.d[i] += inj[i];
+            accepted_sum += inj[i];
+        }
+        m.reservoir += Q + bonus - accepted_sum;
+        inj
+    }
+
+    pub fn erode(m: &mut PD0Lattice) {
+        for i in 0..m.cells() {
+            let excess = m.pi[i] - m.d[i];
+            m.unlocked[i] = m.anchor[i] && excess >= 0;
+            if m.unlocked[i] {
+                let erosion = m.d[i].min(excess);
+                m.d[i] -= erosion;
+                m.reservoir += erosion;
+            }
+        }
+    }
+
+    pub fn siphon(m: &mut PD0Lattice) -> i64 {
+        let snapshot = m.d.clone();
+        let mut incoming = vec![0i64; m.cells()];
+        let mut gross = 0;
+        for j in 0..m.cells() {
+            let xj = snapshot[j];
+            if xj == 0 {
+                continue;
+            }
+            let stronger: Vec<usize> = m.nbrs[j]
+                .iter()
+                .copied()
+                .filter(|&i| snapshot[i] > xj && (!m.anchor[i] || m.defends(i, j)))
+                .collect();
+            if stronger.is_empty() {
+                continue;
+            }
+            let strip = if !m.anchor[j] && stronger.iter().any(|&i| m.anchor[i]) {
+                xj
+            } else {
+                ((xj as i128) * ((Q as i128) * (Q as i128) - (xj as i128) * (xj as i128))
+                    / ((Q as i128) * (Q as i128))) as i64
+            };
+            if strip == 0 {
+                continue;
+            }
+            m.d[j] -= strip;
+            gross += strip;
+            let weights: Vec<i64> = stronger.iter().map(|&i| snapshot[i] - xj).collect();
+            for (&i, amount) in stronger.iter().zip(numeric::allocate_int(strip, &weights)) {
+                incoming[i] += amount;
+            }
+        }
+        for i in 0..m.cells() {
+            if incoming[i] != 0 {
+                let accepted = incoming[i].min(Q - snapshot[i]);
+                m.d[i] += accepted;
+                m.reservoir += incoming[i] - accepted;
+            }
+        }
+        gross
+    }
+
+    pub fn admit(m: &mut PD0Lattice) -> i64 {
+        for i in 0..m.cells() {
+            if m.anchor[i] && m.d[i] < Q {
+                m.anchor[i] = false;
+                m.unlocked[i] = false;
+                m.pi[i] = 0;
+            }
+        }
+        for i in 0..m.cells() {
+            if m.d[i] == Q && !m.anchor[i] && !m.nbrs[i].iter().any(|&j| m.anchor[j]) {
+                m.anchor[i] = true;
+            }
+        }
+        let mut drained = 0;
+        for j in 0..m.cells() {
+            if m.d[j] != 0 && !m.anchor[j] && m.nbrs[j].iter().any(|&i| m.defends(i, j)) {
+                drained += m.d[j];
+                m.d[j] = 0;
+            }
+        }
+        m.reservoir += drained;
+        drained
+    }
+
+    pub fn curiosity(m: &mut PD0Lattice, s: &[f64]) {
+        let previous = m.r.clone();
+        let mut updated = Vec::with_capacity(m.cells());
+        for i in 0..m.cells() {
+            if m.anchor[i] {
+                let kept = previous[i] * s[i];
+                updated.push(kept + s[i] * (1.0 - kept));
+            } else {
+                let local = (1.0 - super::BETA_C) * previous[i]
+                    + ((super::BETA_C * s[i]) * m.d[i] as f64) / Q as f64;
+                let nsum = m.nbrs[i].iter().fold(0.0, |sum, &j| sum + previous[j]);
+                updated.push(
+                    (1.0 - super::BETA_C) * local + (super::BETA_C * nsum) / m.nbrs[i].len() as f64,
+                );
+            }
+        }
+        m.r = updated;
+    }
+
+    pub fn step_event_observed(
+        m: &mut PD0Lattice,
+        u: f64,
+        u_hat: Option<f64>,
+        check: bool,
+        after_erode: &mut dyn FnMut(&PD0Lattice),
+    ) -> Result<(), Pd0Error> {
+        let u_hat = match u_hat {
+            Some(value) => value,
+            None => m.readout(true)?,
+        };
+        if !(0.0 <= u && u <= 1.0 && 0.0 <= u_hat && u_hat <= 1.0) {
+            return Err(Pd0Error::OutOfRange { u, u_hat });
+        }
+        let sensory = m.stimulus(u);
+        m.s.clone_from(&sensory);
+        inject(m, &sensory, (u - u_hat).abs());
+        if check {
+            m.check(false)?;
+        }
+        erode(m);
+        after_erode(m);
+        if check {
+            m.check(false)?;
+        }
+        let mut k = 0u32;
+        loop {
+            k += 1;
+            let mut gross = siphon(m);
+            if check {
+                m.check(false)?;
+            }
+            gross += admit(m);
+            if check {
+                m.check(true)?;
+            }
+            if gross == 0 {
+                break;
+            }
+        }
+        m.last_settle = k;
+        m.total_settle += k as u64;
+        curiosity(m, &sensory);
+        if check {
+            m.check(true)?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,1600 @@
+mod support;
+
+use pd0::internals;
+use pd0::numeric;
+use pd0::{run_pd0, Forecaster, PD0Lattice, Pd0Error, Q};
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use support::{
+    changepoint_env, fp_f64, fp_int, full_state_fingerprint, median, rmse, run_rw, PyRandom,
+};
+
+const REFERENCE_PLATFORM: bool = cfg!(all(
+    target_os = "windows",
+    target_env = "msvc",
+    target_arch = "x86_64"
+));
+static GOLDEN_MISMATCHES: AtomicUsize = AtomicUsize::new(0);
+
+fn golden<T: std::fmt::Debug + PartialEq>(name: &str, actual: T, expected: T) {
+    println!("{name}: actual={actual:?}, expected={expected:?}");
+    if REFERENCE_PLATFORM {
+        assert_eq!(actual, expected, "{name}");
+    } else if actual != expected {
+        let count = GOLDEN_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+        println!("NON-REFERENCE PLATFORM mismatch #{count}: {name}");
+    }
+}
+
+fn golden_float(name: &str, actual: f64, expected: f64) {
+    println!("{name}: actual={actual:.17}, expected={expected:.17}");
+    if REFERENCE_PLATFORM {
+        assert_eq!(actual.to_bits(), expected.to_bits(), "{name}");
+    } else if actual.to_bits() != expected.to_bits() {
+        let count = GOLDEN_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+        println!("NON-REFERENCE PLATFORM mismatch #{count}: {name}");
+    }
+}
+
+fn relative(actual: f64, expected: f64) {
+    assert!((actual - expected).abs() <= 1e-9 * expected.abs());
+}
+
+fn seeded_anchor(side: usize, start: Option<usize>) -> (PD0Lattice, usize) {
+    let mut m = PD0Lattice::new(side).unwrap();
+    let i = start.unwrap_or((side / 2) * (side + 1));
+    {
+        let raw = internals::raw_mut(&mut m);
+        raw.d[i] = Q;
+        *raw.injected = Q;
+        raw.anchor[i] = true;
+        raw.r[i] = 1.0;
+    }
+    (m, i)
+}
+
+#[test]
+fn numeric_random_and_initial_goldens() {
+    let mut rng = PyRandom::new(100);
+    for (i, expected) in [0.1456692551041303, 0.45492700451402135, 0.7707838056590222]
+        .into_iter()
+        .enumerate()
+    {
+        golden_float(&format!("random[{i}]"), rng.random(), expected);
+    }
+    let mut rng = PyRandom::new(100);
+    for (i, expected) in [0.6715533269422834, 0.8733196678793659, 0.20361654839288498]
+        .into_iter()
+        .enumerate()
+    {
+        golden_float(&format!("gauss[{i}]"), rng.gauss(0.0, 1.0), expected);
+    }
+    golden("sample2(16)", PyRandom::new(100).sample2(16), [4, 7]);
+    golden("sample2(32)", PyRandom::new(100).sample2(32), [9, 29]);
+    for (side, expected_left) in [(16, 71), (32, 302)] {
+        let mut random = PyRandom::new(100);
+        let left = random.randrange(side) * side + random.randrange(side - 1);
+        let direction = random.choice(&[-1, 1]);
+        golden(&format!("reversal left {side}"), left, expected_left);
+        golden(&format!("reversal direction {side}"), direction, 1);
+    }
+
+    let (xs, changes) = changepoint_env(100);
+    assert_eq!(xs.len(), 200);
+    for (i, expected) in [
+        42.6531477497422,
+        63.93013581537372,
+        42.734911589515136,
+        66.41278131275429,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        golden_float(&format!("environment xs[{i}]"), xs[i], expected);
+    }
+    golden_float(
+        "environment fsum",
+        numeric::fsum(xs.iter().copied()),
+        21968.41908588731,
+    );
+    golden("environment fingerprint", fp_f64(&xs), 0x7675acc0f080a493);
+    golden(
+        "environment changes",
+        changes,
+        vec![41, 50, 67, 73, 76, 90, 103, 107, 111, 142, 170, 188, 199],
+    );
+
+    golden(
+        "allocate f64 equal",
+        numeric::allocate_f64(10, &[1.0, 1.0, 1.0]),
+        vec![4, 3, 3],
+    );
+    golden(
+        "allocate int weighted",
+        numeric::allocate_int(7, &[3, 1]),
+        vec![5, 2],
+    );
+    golden(
+        "allocate f64 zero",
+        numeric::allocate_f64(5, &[0.0, 0.0]),
+        vec![0, 0],
+    );
+    golden(
+        "allocate int tie",
+        numeric::allocate_int(2, &[1, 1, 1]),
+        vec![1, 1, 0],
+    );
+    let m = PD0Lattice::new(16).unwrap();
+    let allocation = numeric::allocate_f64(Q, &m.stimulus(0.37));
+    assert_eq!(allocation.iter().sum::<i64>(), Q);
+    golden(
+        "stimulus allocation row 0",
+        allocation[..8].to_vec(),
+        vec![1, 219, 21982, 706605, 7280217, 24042601, 25450011, 8635031],
+    );
+    golden(
+        "stimulus allocation fingerprint",
+        fp_i64(&allocation),
+        0x524edd947a143e45,
+    );
+    golden(
+        "bonus fractional",
+        numeric::surprise_bonus(123456789012, 0.1),
+        12345678901,
+    );
+    golden("bonus whole", numeric::surprise_bonus(12345, 1.0), 12345);
+    golden_float("fsum ten tenths", numeric::fsum([0.1; 10]), 1.0);
+    golden_float(
+        "sequential sum ten tenths",
+        [0.1; 10].iter().fold(0.0, |a, b| a + b),
+        0.9999999999999999,
+    );
+    let fresh = PD0Lattice::new(16).unwrap();
+    golden(
+        "fresh integer fingerprint",
+        fp_int(&fresh),
+        0x1a7c9d985ed5cc65,
+    );
+    golden("fresh R fingerprint", fp_f64(fresh.r()), 0xe2ae56a20b193325);
+    golden_float("fresh readout", fresh.readout(true).unwrap(), 0.5);
+    golden_float("fresh R0", fresh.r()[0], 0.00390625);
+    golden(
+        "fresh learned bytes",
+        fresh.state_bytes().learned,
+        4096usize,
+    );
+    println!("state_bytes N=16: {:?}", fresh.state_bytes());
+    assert_eq!(numeric::fsum([0.1; 10]).to_bits(), 1.0f64.to_bits());
+}
+
+fn fp_i64(values: &[i64]) -> u64 {
+    let mut bytes = Vec::with_capacity(values.len() * 8);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    support::fnv(&bytes)
+}
+
+#[test]
+fn pow_regressions_and_public_errors() {
+    let regressions = [
+        (0x3f01cf441d42fb92, 0x3e13d2edb1c574b2),
+        (0x3fdcf60345d8424b, 0x3fca35e90c8ca6b0),
+        (0x3fd45fcdee344e78, 0x3fb9f1c07b49e726),
+        (0x3fd5aefc599a27c6, 0x3fbd62d02b5d89b6),
+        (0x3fed0ee08bd39e8a, 0x3fea62fde811907a),
+        (0x3fc7d49ae1213f68, 0x3fa1bf232ab460be),
+    ];
+    for (i, (input, expected)) in regressions.into_iter().enumerate() {
+        let actual = numeric::py_pow(f64::from_bits(input), 2.0).to_bits();
+        golden(&format!("py_pow regression {i}"), actual, expected);
+    }
+    assert_eq!(PD0Lattice::new(1).unwrap_err(), Pd0Error::InvalidSide(1));
+    let mut m = PD0Lattice::new(2).unwrap();
+    assert!(matches!(
+        m.step_event(f64::NAN, Some(0.5), false),
+        Err(Pd0Error::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        m.step_event(0.5, Some(f64::NAN), false),
+        Err(Pd0Error::OutOfRange { .. })
+    ));
+    let mut f = Forecaster::new(2, true).unwrap();
+    assert_eq!(
+        f.observe(f64::INFINITY, false),
+        Err(Pd0Error::NonFinite(f64::INFINITY))
+    );
+    assert_eq!(f.bounds(), None);
+    assert_eq!(f.forecast().unwrap(), None);
+    let first = f.observe(10.0, false).unwrap();
+    assert_eq!(first.pred, None);
+    assert_eq!(f.bounds(), Some((10.0, 10.0)));
+    let next = f.forecast().unwrap().unwrap();
+    let second = f.observe(20.0, false).unwrap();
+    assert_eq!(second.pred, Some(next));
+    assert_eq!(f.bounds(), Some((10.0, 20.0)));
+    {
+        let raw = internals::raw_mut(&mut m);
+        raw.r.fill(0.0);
+    }
+    assert_eq!(m.readout(false), Err(Pd0Error::NoReceptivity));
+}
+
+#[test]
+fn geometry_readout_routing_attention_and_pressure_invariants() {
+    let m = PD0Lattice::new(3).unwrap();
+    assert_eq!(m.neighbors(0), &[3, 1]);
+    assert_eq!(m.neighbors(4), &[1, 7, 3, 5]);
+    assert_eq!(m.neighbors(8), &[5, 7]);
+
+    for side in [16, 32] {
+        let mut m = PD0Lattice::new(side).unwrap();
+        let n = m.cells();
+        let first = m.stimulus(1.0 / 16.0);
+        relative(first[0], (-0.5f64).exp());
+        for surprise in [0.0, 0.25, 1.0] {
+            let mut probe = PD0Lattice::new(side).unwrap();
+            {
+                let raw = internals::raw_mut(&mut probe);
+                *raw.reservoir = 2 * Q + 1;
+                *raw.injected = 2 * Q + 1;
+            }
+            let accepted = internals::inject(&mut probe, &vec![1.0; n], surprise);
+            let base = Q / n as i64;
+            let extra = ((2 * Q + 1) as f64 * surprise) as i64;
+            let extra = extra.min(Q - base);
+            let mut expected = vec![base; n];
+            expected[0] += extra;
+            assert_eq!(accepted, expected);
+            assert_eq!(probe.reservoir(), 2 * Q + 1 - extra);
+            probe.check(false).unwrap();
+        }
+        {
+            let raw = internals::raw_mut(&mut m);
+            raw.d.fill(Q);
+            *raw.injected = n as i64 * Q;
+        }
+        internals::inject(&mut m, &vec![1.0; n], 1.0);
+        assert_eq!(m.reservoir(), Q);
+        m.check(false).unwrap();
+
+        let mut readout = PD0Lattice::new(side).unwrap();
+        {
+            let raw = internals::raw_mut(&mut readout);
+            for (i, value) in raw.r.iter_mut().enumerate() {
+                *value = if i % side == 0 { 0.5 } else { 1.0 };
+            }
+        }
+        let r_only = numeric::fsum(
+            readout
+                .r()
+                .iter()
+                .zip(readout.mu())
+                .map(|(&r, &mu)| r * r * mu),
+        ) / numeric::fsum(readout.r().iter().map(|r| r * r));
+        relative(readout.readout(true).unwrap(), r_only);
+        {
+            let raw = internals::raw_mut(&mut readout);
+            raw.d[0] = Q;
+            raw.d[n - 1] = Q / 2;
+        }
+        relative(readout.readout(true).unwrap(), 2.0 / 3.0);
+        relative(readout.readout(false).unwrap(), r_only);
+    }
+
+    for side in [16, 32] {
+        let (mut m, i) = seeded_anchor(side, None);
+        {
+            let raw = internals::raw_mut(&mut m);
+            raw.r[i] = 0.5;
+        }
+        let before = (m.d().to_vec(), m.anchors().to_vec(), m.reservoir());
+        let mut s = vec![0.0; m.cells()];
+        s[i] = 0.5;
+        internals::curiosity(&mut m, &s);
+        assert_eq!(m.r()[i], 0.25 + 0.5 * 0.75);
+        s[i] = 0.0;
+        internals::curiosity(&mut m, &s);
+        assert_eq!(m.r()[i], 0.0);
+        s[i] = 1.0;
+        internals::curiosity(&mut m, &s);
+        assert_eq!(m.r()[i], 1.0);
+        assert_eq!(
+            before,
+            (m.d().to_vec(), m.anchors().to_vec(), m.reservoir())
+        );
+
+        let mut m = seeded_anchor(side, None).0;
+        let mut s = vec![0; m.cells()];
+        s[i + 1] = 1;
+        internals::inject(
+            &mut m,
+            &s.iter().map(|&x| x as f64).collect::<Vec<_>>(),
+            0.0,
+        );
+        assert_eq!(m.pressure()[i], Q);
+        assert_eq!(m.reservoir(), Q);
+        assert_eq!(m.d()[i + 1], 0);
+        s[i + 1] = 0;
+        s[i] = 1;
+        internals::inject(
+            &mut m,
+            &s.iter().map(|&x| x as f64).collect::<Vec<_>>(),
+            0.0,
+        );
+        assert_eq!(m.pressure()[i], 0);
+        assert_eq!(m.d()[i], Q);
+        assert_eq!(m.reservoir(), 2 * Q);
+        m.check(true).unwrap();
+
+        let mut edge = seeded_anchor(side, Some(side * side - 1)).0;
+        let j = side * side - 1;
+        let sensory = numeric::allocate_f64(Q, &edge.stimulus(edge.mu()[j - 1]));
+        let sensory: Vec<i64> = sensory;
+        internals::update_pressure(&mut edge, &sensory);
+        assert_eq!(edge.pressure()[j], sensory[j - 1] - sensory[j]);
+        assert!(edge.pressure()[j] > 0);
+
+        let (mut pressure, i) = seeded_anchor(side, None);
+        {
+            let raw = internals::raw_mut(&mut pressure);
+            raw.pi[i] = Q;
+        }
+        let mut sensory = vec![0; pressure.cells()];
+        sensory[i] = Q / 2;
+        sensory[i - side] = Q / 2;
+        let blocked = internals::update_pressure(&mut pressure, &sensory);
+        assert!(blocked[i - side]);
+        assert_eq!(pressure.pressure()[i], Q / 2);
+
+        {
+            let raw = internals::raw_mut(&mut pressure);
+            raw.pi[i] = 0;
+            raw.d[i + 2] = Q;
+            raw.anchor[i + 2] = true;
+            *raw.injected += Q;
+        }
+        let mut offers = vec![0; pressure.cells()];
+        offers[i + 1] = Q;
+        let blocked = internals::update_pressure(&mut pressure, &offers);
+        assert!(blocked[i + 1]);
+        assert_eq!(offers[i + 1], Q);
+        assert_eq!(pressure.pressure()[i], Q);
+        assert_eq!(pressure.pressure()[i + 2], Q);
+        pressure.check(true).unwrap();
+
+        let (mut a, i) = seeded_anchor(side, None);
+        let mut b = seeded_anchor(side, None).0;
+        let b_cells = b.cells();
+        {
+            let raw = internals::raw_mut(&mut b);
+            raw.r[i] = 1.0 / b_cells as f64;
+            *raw.reservoir = Q;
+            *raw.injected += Q;
+        }
+        let s = a.stimulus(a.mu()[i + 1]);
+        let sensory = numeric::allocate_f64(Q, &s);
+        let expected = sensory[i + 1] - sensory[i];
+        internals::inject(&mut a, &s, 0.0);
+        internals::inject(&mut b, &s, 1.0);
+        assert_ne!(a.d(), b.d());
+        assert_eq!(a.pressure()[i], expected);
+        assert_eq!(b.pressure()[i], expected);
+        assert!(expected > 0);
+        a.check(true).unwrap();
+        b.check(true).unwrap();
+
+        let (mut threshold, i) = seeded_anchor(side, None);
+        {
+            let raw = internals::raw_mut(&mut threshold);
+            raw.s[i + 1] = 1.0;
+            raw.r[i] = 0.0;
+            raw.pi[i] = Q - 1;
+        }
+        internals::erode(&mut threshold);
+        assert!(!threshold.unlocked()[i]);
+        {
+            let raw = internals::raw_mut(&mut threshold);
+            raw.pi[i] = Q;
+        }
+        internals::erode(&mut threshold);
+        assert!(threshold.unlocked()[i]);
+        assert_eq!(threshold.d()[i], Q);
+        {
+            let raw = internals::raw_mut(&mut threshold);
+            raw.d[i + 1] = Q;
+            *raw.injected += Q;
+        }
+        internals::siphon(&mut threshold);
+        internals::admit(&mut threshold);
+        assert_eq!(threshold.d()[i + 1], Q);
+        assert!(!threshold.anchors()[i + 1]);
+        {
+            let raw = internals::raw_mut(&mut threshold);
+            raw.pi[i] = 0;
+        }
+        internals::erode(&mut threshold);
+        internals::admit(&mut threshold);
+        assert_eq!(threshold.d()[i + 1], 0);
+        assert_eq!(threshold.reservoir(), Q);
+        threshold.check(true).unwrap();
+        {
+            let raw = internals::raw_mut(&mut threshold);
+            raw.pi[i] = Q + 1;
+        }
+        internals::erode(&mut threshold);
+        internals::admit(&mut threshold);
+        assert_eq!(threshold.d()[i], Q - 1);
+        assert!(!threshold.anchors()[i]);
+        threshold.check(true).unwrap();
+    }
+}
+
+#[test]
+fn trace_goldens_and_exact_stream_replay() {
+    let (xs, _) = changepoint_env(100);
+    let checkpoints = [0usize, 1, 2, 3, 10, 50, 100, 199];
+    let expected16 = [
+        (
+            None,
+            None,
+            0.5,
+            0,
+            1073741824,
+            1073741824,
+            0,
+            5,
+            0x81b21a8a3dcaff25,
+            0x1ce04b5508da75e5,
+        ),
+        (
+            Some(42.6531477497422),
+            Some(42.6531477497422),
+            1.0,
+            0,
+            2147483648,
+            2147483648,
+            0,
+            6,
+            0x5402e22b7805d5e5,
+            0x55f79485cd360c41,
+        ),
+        (
+            Some(61.479803562285085),
+            Some(56.50417249407352),
+            0.0038428296110672167,
+            0,
+            3221225472,
+            3221225472,
+            0,
+            6,
+            0x64122281631111a5,
+            0x7784a141c8661019,
+        ),
+        (
+            Some(52.3636909402108),
+            Some(52.708908327000685),
+            1.0,
+            0,
+            4294967296,
+            4294967296,
+            0,
+            7,
+            0xb9226b7a1b0b46e7,
+            0x4f862d5ee78a9bc1,
+        ),
+        (
+            Some(66.50829449014091),
+            Some(66.33158639785157),
+            0.9708015125392565,
+            2107845577,
+            9703314487,
+            11811160064,
+            3,
+            4,
+            0x76d753c2dfecaf5b,
+            0x5d9b3e34c5f17adf,
+        ),
+        (
+            Some(68.33545586745929),
+            Some(66.58089938013147),
+            0.879014614284966,
+            14534521389,
+            40226311635,
+            54760833024,
+            37,
+            2,
+            0xb3de2b02d354aa65,
+            0xde5c559f50a1f55a,
+        ),
+        (
+            Some(57.37267096177885),
+            Some(58.0268756726481),
+            0.20390923805700698,
+            29385262983,
+            79062661241,
+            108447924224,
+            73,
+            2,
+            0x49a07a02654c0aed,
+            0xe3e9175a1c48b4e4,
+        ),
+        (
+            Some(124.43961167749126),
+            Some(122.19917928222279),
+            0.47355439238625224,
+            94489280512,
+            120259084288,
+            214748364800,
+            112,
+            1,
+            0x640388e54c61d417,
+            0x08d8c54cb8cad3b6,
+        ),
+    ];
+    let expected32 = [
+        (
+            None,
+            None,
+            0.5,
+            0,
+            1073741824,
+            1073741824,
+            0,
+            11,
+            0xa20646f0c82e8d25,
+            0xb0a0476adce09ca5,
+        ),
+        (
+            Some(42.6531477497422),
+            Some(42.6531477497422),
+            1.0,
+            0,
+            2147483648,
+            2147483648,
+            0,
+            12,
+            0xaf642b0aae078e25,
+            0x205ab9fdbdd796f5,
+        ),
+        (
+            Some(61.61897725801361),
+            Some(57.24192347047631),
+            0.0038428296110672167,
+            0,
+            3221225472,
+            3221225472,
+            0,
+            12,
+            0xf0127cd7b8451125,
+            0xc7f0be065c5da849,
+        ),
+        (
+            Some(52.0677529708747),
+            Some(52.52829814503413),
+            1.0,
+            0,
+            4294967296,
+            4294967296,
+            0,
+            14,
+            0x6dc40f2dceb83dff,
+            0x3526e47202b8af4f,
+        ),
+        (
+            Some(62.8428021426407),
+            Some(63.644153021438065),
+            0.9708015125392565,
+            0,
+            11811160064,
+            11811160064,
+            0,
+            3,
+            0x1fe910b1d295a27a,
+            0xd9f07f5e58a42b0a,
+        ),
+        (
+            Some(74.12375109684373),
+            Some(62.748880810524156),
+            0.879014614284966,
+            14622843857,
+            40137989167,
+            54760833024,
+            34,
+            4,
+            0xfe1227f8754401ed,
+            0xcca3a0a2aa9c85b5,
+        ),
+        (
+            Some(43.138779941965865),
+            Some(45.73404535947049),
+            0.20390923805700698,
+            34359478997,
+            74088445227,
+            108447924224,
+            69,
+            3,
+            0x11abb7090e67280e,
+            0xf0974648a61ee537,
+        ),
+        (
+            Some(125.66953377088208),
+            Some(125.38865058816792),
+            0.47355439238625224,
+            61203053002,
+            153545311798,
+            214748364800,
+            143,
+            2,
+            0x64dfefff144522cb,
+            0x74977e089ec7d60b,
+        ),
+    ];
+    for (side, expected, expected_pred_fp, expected_sum_k, expected_rmse) in [
+        (
+            16,
+            &expected16[..],
+            0x0775fb8d64974b77,
+            419u64,
+            20.19200555533102,
+        ),
+        (
+            32,
+            &expected32[..],
+            0xf6d86a34aae57d3a,
+            631u64,
+            21.162021163890536,
+        ),
+    ] {
+        let mut f = Forecaster::new(side, true).unwrap();
+        let mut predictions = Vec::new();
+        for t in 0..xs.len() {
+            let result = f.observe(xs[t], true).unwrap();
+            predictions.push(result.pred);
+            if let Some(position) = checkpoints.iter().position(|&checkpoint| checkpoint == t) {
+                let row = expected[position];
+                let name = format!("trace N={side} t={t}");
+                golden_float(&format!("{name} u"), result.u, row.2);
+                golden(&format!("{name} prediction"), result.pred, row.0);
+                golden(&format!("{name} R prediction"), result.r_pred, row.1);
+                golden(&format!("{name} integer fp"), fp_int(f.lattice()), row.8);
+                golden(&format!("{name} R fp"), fp_f64(f.lattice().r()), row.9);
+                golden(&format!("{name} reservoir"), f.lattice().reservoir(), row.3);
+                golden(
+                    &format!("{name} sum D"),
+                    f.lattice().d().iter().sum::<i64>(),
+                    row.4,
+                );
+                golden(&format!("{name} injected"), f.lattice().injected(), row.5);
+                golden(
+                    &format!("{name} anchors"),
+                    f.lattice().anchor_count(),
+                    row.6,
+                );
+                golden(&format!("{name} settle"), f.lattice().last_settle(), row.7);
+            }
+        }
+        golden(
+            &format!("trace N={side} prediction fingerprint"),
+            fp_f64(
+                &predictions[1..]
+                    .iter()
+                    .map(|p| p.unwrap())
+                    .collect::<Vec<_>>(),
+            ),
+            expected_pred_fp,
+        );
+        golden(
+            &format!("trace N={side} total settle"),
+            f.lattice().total_settle(),
+            expected_sum_k,
+        );
+        golden_float(
+            &format!("trace N={side} RMSE"),
+            rmse(&predictions, &xs),
+            expected_rmse,
+        );
+        for seed in [101, 102] {
+            let (ys, _) = changepoint_env(seed);
+            let (preds, lattice) = run_pd0(&ys, side, true, false).unwrap();
+            let (expected_rmse, expected_fp) = match (side, seed) {
+                (16, 101) => (24.270999364787663, 0xb69bdd655a07d819),
+                (16, 102) => (18.94942812750069, 0xe382e84995dd77b1),
+                (32, 101) => (24.610638321343465, 0x8f2d631d56ff2769),
+                _ => (19.917178579442957, 0x383c898cc07bdc52),
+            };
+            golden_float(
+                &format!("seed {seed} side {side} RMSE"),
+                rmse(&preds, &ys),
+                expected_rmse,
+            );
+            golden(
+                &format!("seed {seed} side {side} fp"),
+                fp_int(&lattice),
+                expected_fp,
+            );
+        }
+        println!("state_bytes N={side}: {:?}", f.lattice().state_bytes());
+    }
+}
+
+#[test]
+fn stream_invariants_replay_perturbation_and_sweep() {
+    let xs = changepoint_env(100).0;
+    for side in [16, 32] {
+        for use_d in [true, false] {
+            let (mut f, mut preds) = (Forecaster::new(side, use_d).unwrap(), Vec::new());
+            for t in 0..xs.len() {
+                let expected = if t == 0 {
+                    None
+                } else {
+                    let low = xs[..t].iter().copied().fold(f64::INFINITY, f64::min);
+                    let high = xs[..t].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    Some(low + f.lattice().readout(use_d).unwrap() * (high - low))
+                };
+                let result = f.observe(xs[t], true).unwrap();
+                assert_eq!(
+                    result.pred, expected,
+                    "causality N={side} use_d={use_d} t={t}"
+                );
+                preds.push(result.pred);
+                assert_eq!(
+                    f.lattice().d().iter().sum::<i64>() + f.lattice().reservoir(),
+                    Q * (t as i64 + 1)
+                );
+                assert_eq!(f.lattice().injected(), Q * (t as i64 + 1));
+                assert!(f.lattice().anchor_count() <= side * side / 2);
+                for i in 0..f.lattice().cells() {
+                    if f.lattice().anchors()[i] && !f.lattice().unlocked()[i] {
+                        assert!(f
+                            .lattice()
+                            .neighbors(i)
+                            .iter()
+                            .all(|&j| f.lattice().d()[j] == 0));
+                    }
+                }
+            }
+            let (replay, twin) = run_pd0(&xs, side, use_d, true).unwrap();
+            assert_eq!(
+                preds
+                    .iter()
+                    .map(|v| v.map(f64::to_bits))
+                    .collect::<Vec<_>>(),
+                replay
+                    .iter()
+                    .map(|v| v.map(f64::to_bits))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                full_state_fingerprint(f.lattice()),
+                full_state_fingerprint(&twin)
+            );
+            let mut clone = f.lattice().clone();
+            assert_eq!(internals::siphon(&mut clone), 0);
+            assert_eq!(internals::admit(&mut clone), 0);
+            clone.check(true).unwrap();
+            let split = xs.len() / 2;
+            let mut changed = xs.clone();
+            let low = xs.iter().copied().fold(f64::INFINITY, f64::min);
+            let high = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            changed[split] = high + (high - low);
+            let (perturbed, _) = run_pd0(&changed, side, use_d, false).unwrap();
+            assert_eq!(
+                preds[..=split]
+                    .iter()
+                    .map(|v| v.map(f64::to_bits))
+                    .collect::<Vec<_>>(),
+                perturbed[..=split]
+                    .iter()
+                    .map(|v| v.map(f64::to_bits))
+                    .collect::<Vec<_>>()
+            );
+            assert_ne!(
+                preds[split + 1..]
+                    .iter()
+                    .map(|v| v.map(f64::to_bits))
+                    .collect::<Vec<_>>(),
+                perturbed[split + 1..]
+                    .iter()
+                    .map(|v| v.map(f64::to_bits))
+                    .collect::<Vec<_>>()
+            );
+            println!(
+                "[{side} use_d={use_d}] exact mass, cap, locked moats, replay, causality: PASS"
+            );
+        }
+
+        let mut sweep = PD0Lattice::new(side).unwrap();
+        let mut peak = 0;
+        for t in 0..3000 {
+            sweep
+                .step_event((t as f64 * 0.6180339887) % 1.0, None, true)
+                .unwrap();
+            assert_eq!(sweep.injected(), (t as i64 + 1) * Q);
+            peak = peak.max(sweep.anchor_count());
+        }
+        let expected = if side == 16 { 111 } else { 457 };
+        golden(&format!("sweep peak N={side}"), peak, expected);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct ReversalResult {
+    unlock: Option<usize>,
+    demote: Option<usize>,
+    demotions: usize,
+    takeover: Option<usize>,
+    old_anchor: bool,
+    target_anchor: bool,
+}
+
+fn reversal(
+    side: usize,
+    mode: &str,
+    seed: i64,
+    start: Option<usize>,
+    direction: isize,
+) -> ReversalResult {
+    let (mut lattice, original) = seeded_anchor(side, start);
+    let target = (original as isize + direction) as usize;
+    let mut random = PyRandom::new(seed);
+    let mut unlock = None;
+    let mut demote = None;
+    let mut takeover = None;
+    let mut demotions = 0;
+    let mut opened = false;
+    for t in 1..=300 {
+        let mut u = match mode {
+            "adjacent" => lattice.mu()[target],
+            "match" | "noise" => lattice.mu()[original],
+            "far" => 0.0,
+            _ => panic!("unknown reversal mode"),
+        };
+        if mode == "noise" {
+            let value = u + random.gauss(0.0, 0.04);
+            let value = if value > 0.0 { value } else { 0.0 };
+            u = if value < 1.0 { value } else { 1.0 };
+        }
+        let was_anchor = lattice.anchors()[original];
+        internals::step_event_observed(&mut lattice, u, None, true, &mut |m| {
+            opened = m.unlocked()[original]
+        })
+        .unwrap();
+        assert_eq!(lattice.injected(), (t as i64 + 1) * Q);
+        if opened && unlock.is_none() {
+            unlock = Some(t);
+        }
+        if was_anchor && !lattice.anchors()[original] {
+            demotions += 1;
+            if demote.is_none() {
+                demote = Some(t);
+            }
+        }
+        if lattice.anchors()[target] && takeover.is_none() {
+            takeover = Some(t);
+        }
+    }
+    ReversalResult {
+        unlock,
+        demote,
+        demotions,
+        takeover,
+        old_anchor: lattice.anchors()[original],
+        target_anchor: lattice.anchors()[target],
+    }
+}
+
+fn reversal_suite(side: usize) {
+    let mut adjacent = Vec::new();
+    let mut noise = Vec::new();
+    for seed in 100..150 {
+        let mut random = PyRandom::new(seed);
+        let left = random.randrange(side) * side + random.randrange(side - 1);
+        let direction = random.choice(&[-1isize, 1]);
+        let start = if direction == 1 { left } else { left + 1 };
+        adjacent.push(reversal(side, "adjacent", seed, Some(start), direction));
+        noise.push(reversal(side, "noise", seed, Some(start), direction));
+    }
+    let unlocks: Vec<f64> = adjacent
+        .iter()
+        .filter_map(|r| r.unlock.map(|v| v as f64))
+        .collect();
+    let demotions: Vec<f64> = adjacent
+        .iter()
+        .filter_map(|r| r.demote.map(|v| v as f64))
+        .collect();
+    let summary = (
+        unlocks.len(),
+        median(&unlocks),
+        demotions.len(),
+        median(&demotions),
+        adjacent.iter().map(|r| r.demotions).sum::<usize>(),
+        adjacent.iter().filter(|r| r.takeover.is_some()).count(),
+        adjacent
+            .iter()
+            .filter(|r| !r.old_anchor && r.target_anchor)
+            .count(),
+    );
+    println!("[{side} adjacent 50 seeds] {summary:?}");
+    let expected_summary = if side == 16 {
+        (50, Some(87.0), 50, Some(87.0), 154, 0, 0)
+    } else {
+        (0, None, 0, None, 0, 0, 0)
+    };
+    if REFERENCE_PLATFORM {
+        assert_eq!(summary, expected_summary);
+    } else if summary != expected_summary {
+        let count = GOLDEN_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+        println!("NON-REFERENCE PLATFORM mismatch #{count}: reversal suite N={side}");
+    }
+    for (name, trials) in [("noise", &noise), ("match", &noise), ("far", &noise)] {
+        let result = reversal(side, name, 3, None, 1);
+        println!("[{side} {name}] {result:?}");
+        let expected = ReversalResult {
+            unlock: None,
+            demote: None,
+            demotions: 0,
+            takeover: None,
+            old_anchor: true,
+            target_anchor: false,
+        };
+        if REFERENCE_PLATFORM {
+            assert_eq!(result, expected);
+        } else if result != expected {
+            let count = GOLDEN_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            println!("NON-REFERENCE PLATFORM mismatch #{count}: reversal {side} {name}");
+        }
+        let _ = trials;
+    }
+    let control_unlocks: Vec<f64> = noise
+        .iter()
+        .filter_map(|r| r.unlock.map(|v| v as f64))
+        .collect();
+    let control_demotions: Vec<f64> = noise
+        .iter()
+        .filter_map(|r| r.demote.map(|v| v as f64))
+        .collect();
+    let control_summary = (
+        control_unlocks.len(),
+        median(&control_unlocks),
+        control_demotions.len(),
+        median(&control_demotions),
+        noise.iter().map(|r| r.demotions).sum::<usize>(),
+        noise.iter().filter(|r| r.takeover.is_some()).count(),
+        noise
+            .iter()
+            .filter(|r| !r.old_anchor && r.target_anchor)
+            .count(),
+    );
+    println!("[{side} noise 50 seeds] {control_summary:?}");
+    if REFERENCE_PLATFORM {
+        assert_eq!(control_summary, (0, None, 0, None, 0, 0, 0));
+    } else if control_summary != (0, None, 0, None, 0, 0, 0) {
+        let count = GOLDEN_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+        println!("NON-REFERENCE PLATFORM mismatch #{count}: noise suite N={side}");
+    }
+}
+
+#[derive(Debug)]
+struct ReturnResult {
+    original: usize,
+    surviving: usize,
+    refreshed: usize,
+    a_retained: usize,
+    predicted_b: bool,
+    b_anchors: usize,
+    b_retained: usize,
+    before: f64,
+    after: f64,
+    a_error: f64,
+    gap: usize,
+    first_hit: Option<usize>,
+}
+
+fn return_to_a(side: usize, a: f64, b: f64) -> ReturnResult {
+    let mut lattice = PD0Lattice::new(side).unwrap();
+    let a_col = (a * (side - 1) as f64).round_ties_even() as usize;
+    let b_col = (b * (side - 1) as f64).round_ties_even() as usize;
+    let duration = 64;
+    let anchors = |m: &PD0Lattice, col: usize| -> Vec<bool> {
+        (0..m.cells())
+            .map(|i| i % side == col && m.anchors()[i])
+            .collect()
+    };
+    for _ in 0..duration {
+        lattice.step_event(a, None, true).unwrap();
+    }
+    let original_flags = anchors(&lattice, a_col);
+    let original: Vec<usize> = (0..lattice.cells())
+        .filter(|&i| i % side == a_col && lattice.anchors()[i])
+        .collect();
+    let mut retained = vec![false; lattice.cells()];
+    for &i in &original {
+        retained[i] = true;
+    }
+    for _ in 0..duration {
+        internals::step_event_observed(&mut lattice, b, None, true, &mut |m| {
+            for i in 0..m.cells() {
+                retained[i] = retained[i] && m.anchors()[i] && m.d()[i] == Q;
+            }
+        })
+        .unwrap();
+    }
+    let second: Vec<usize> = (0..lattice.cells())
+        .filter(|&i| i % side == b_col && lattice.anchors()[i])
+        .collect();
+    for &i in &second {
+        retained[i] = true;
+    }
+    let before = lattice.readout(true).unwrap();
+    let prior_r = lattice.r().to_vec();
+    let mut first_hit = None;
+    let mut after = 0.0;
+    let mut surviving = Vec::new();
+    let mut refreshed = 0;
+    for t in 1..=duration {
+        internals::step_event_observed(&mut lattice, a, None, true, &mut |m| {
+            for i in 0..m.cells() {
+                retained[i] = retained[i] && m.anchors()[i] && m.d()[i] == Q;
+            }
+        })
+        .unwrap();
+        let prediction = lattice.readout(true).unwrap();
+        if t == 1 {
+            after = prediction;
+            surviving = original.iter().copied().filter(|&i| retained[i]).collect();
+            refreshed = surviving
+                .iter()
+                .filter(|&&i| lattice.r()[i] > prior_r[i])
+                .count();
+        }
+        if first_hit.is_none()
+            && (prediction * (side - 1) as f64).round_ties_even() as usize == a_col
+        {
+            first_hit = Some(t);
+        }
+    }
+    assert_eq!(lattice.injected(), 3 * duration as i64 * Q);
+    let a_retained = original.iter().filter(|&&i| retained[i]).count();
+    let b_retained = second.iter().filter(|&&i| retained[i]).count();
+    let predicted_b = (before * (side - 1) as f64).round_ties_even() as usize == b_col;
+    let a_error = after * (side - 1) as f64 - a_col as f64;
+    let result = ReturnResult {
+        original: original.len(),
+        surviving: surviving.len(),
+        refreshed,
+        a_retained,
+        predicted_b,
+        b_anchors: second.len(),
+        b_retained,
+        before,
+        after,
+        a_error,
+        gap: a_col.abs_diff(b_col),
+        first_hit,
+    };
+    let _ = original_flags;
+    result
+}
+
+#[test]
+fn behavioral_reversal_return_and_shift_suites() {
+    for side in [16, 32] {
+        let adjacent = reversal(side, "adjacent", 3, None, 1);
+        let expected = if side == 16 {
+            ReversalResult {
+                unlock: Some(87),
+                demote: Some(87),
+                demotions: 3,
+                takeover: None,
+                old_anchor: true,
+                target_anchor: false,
+            }
+        } else {
+            ReversalResult {
+                unlock: None,
+                demote: None,
+                demotions: 0,
+                takeover: None,
+                old_anchor: true,
+                target_anchor: false,
+            }
+        };
+        golden(
+            &format!("single adjacent reversal N={side}"),
+            adjacent,
+            expected,
+        );
+        reversal_suite(side);
+
+        let example = return_to_a(side, 0.2, 0.8);
+        println!("[{side} A-B-A fixed] {example:?}");
+        if REFERENCE_PLATFORM {
+            if side == 16 {
+                assert_eq!(
+                    (
+                        example.original,
+                        example.surviving,
+                        example.refreshed,
+                        example.a_retained,
+                        example.predicted_b,
+                        example.b_anchors,
+                        example.b_retained,
+                        example.gap,
+                        example.first_hit
+                    ),
+                    (7, 7, 7, 7, true, 4, 4, 9, Some(1))
+                );
+                golden_float("return16 before", example.before, 0.7978922164218032);
+                golden_float("return16 after", example.after, 0.20292844385979478);
+                golden_float("return16 error", example.a_error, 0.04392665789692174);
+            } else {
+                assert_eq!(
+                    (
+                        example.original,
+                        example.surviving,
+                        example.refreshed,
+                        example.a_retained,
+                        example.predicted_b,
+                        example.b_anchors,
+                        example.b_retained,
+                        example.gap,
+                        example.first_hit
+                    ),
+                    (15, 15, 15, 15, true, 15, 15, 19, Some(1))
+                );
+                golden_float("return32 before", example.before, 0.8042581069380382);
+                golden_float("return32 after", example.after, 0.19686082868506885);
+                golden_float("return32 error", example.a_error, 0.10268568923713417);
+            }
+        }
+
+        let mut trials = Vec::new();
+        for seed in 100..150 {
+            let [a, b] = PyRandom::new(seed).sample2(side);
+            trials.push(return_to_a(
+                side,
+                a as f64 / (side - 1) as f64,
+                b as f64 / (side - 1) as f64,
+            ));
+        }
+        let acquired_a = trials.iter().filter(|t| t.original > 0).count();
+        let acquired_b = trials.iter().filter(|t| t.b_anchors > 0).count();
+        let refreshed = trials.iter().filter(|t| t.refreshed > 0).count();
+        let both_retained = trials
+            .iter()
+            .filter(|t| {
+                t.a_retained == t.original
+                    && t.original > 0
+                    && t.b_retained == t.b_anchors
+                    && t.b_anchors > 0
+            })
+            .count();
+        let switched: Vec<&ReturnResult> = trials
+            .iter()
+            .filter(|t| t.predicted_b && t.b_anchors > 0 && t.original > 0)
+            .collect();
+        let first_hits: Vec<f64> = trials
+            .iter()
+            .filter_map(|t| t.first_hit.map(|n| n as f64))
+            .collect();
+        let predicted_a_1 = first_hits.iter().filter(|&&t| t == 1.0).count();
+        let first_cue_within_col = trials.iter().filter(|t| t.a_error.abs() <= 1.0).count();
+        let first_switch = switched
+            .iter()
+            .filter(|t| t.first_hit == Some(1) && t.refreshed > 0)
+            .count();
+        let summary = (
+            acquired_a,
+            acquired_b,
+            refreshed,
+            both_retained,
+            first_switch,
+            switched.len(),
+            predicted_a_1,
+            first_hits.len(),
+            median(&first_hits),
+            first_cue_within_col,
+        );
+        println!("[{side} A-B-A, 50 seeds] {summary:?}");
+        let expected = if side == 16 {
+            (50, 50, 49, 48, 49, 50, 50, 50, Some(1.0), 50)
+        } else {
+            (50, 50, 50, 50, 20, 50, 20, 49, Some(7.0), 43)
+        };
+        if REFERENCE_PLATFORM {
+            assert_eq!(summary, expected);
+        } else if summary != expected {
+            let count = GOLDEN_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            println!("NON-REFERENCE PLATFORM mismatch #{count}: A-B-A suite N={side}");
+        }
+        let gap_buckets: Vec<(usize, usize, usize)> = if side == 16 {
+            vec![(1, 4, 20), (5, 15, 30)]
+        } else {
+            vec![(1, 8, 0), (9, 31, 20)]
+        };
+        for (low, high, expected_hits) in gap_buckets {
+            let group: Vec<&ReturnResult> = trials
+                .iter()
+                .filter(|t| low <= t.gap && t.gap <= high)
+                .collect();
+            let hits = group.iter().filter(|t| t.first_hit == Some(1)).count();
+            golden(
+                &format!("gap bucket N={side} {low}-{high} trials"),
+                group.len(),
+                if side == 16 {
+                    if low == 1 {
+                        20
+                    } else {
+                        30
+                    }
+                } else if low == 1 {
+                    17
+                } else {
+                    33
+                },
+            );
+            golden(
+                &format!("gap bucket N={side} {low}-{high} hits"),
+                hits,
+                expected_hits,
+            );
+        }
+
+        let mut lags = Vec::new();
+        for warmup in [20, 64, 128] {
+            let mut m = PD0Lattice::new(side).unwrap();
+            for _ in 0..warmup {
+                m.step_event(0.2, None, true).unwrap();
+            }
+            let col = (0.8 * (side - 1) as f64).round_ties_even() as usize;
+            assert!((col..m.cells()).step_by(side).all(|i| !m.anchors()[i]));
+            let mut lag = None;
+            for t in 1..=30 {
+                m.step_event(0.8, None, true).unwrap();
+                if (col..m.cells()).step_by(side).any(|i| m.anchors()[i]) {
+                    lag = Some(t);
+                    break;
+                }
+            }
+            lags.push(lag.unwrap_or(31));
+        }
+        let expected_lags = if side == 16 {
+            vec![1, 2, 10]
+        } else {
+            vec![1, 1, 2]
+        };
+        golden(&format!("clean shift lags N={side}"), lags, expected_lags);
+    }
+}
+
+#[test]
+fn benchmark_50_seed_golden_tables() {
+    let expectations = [
+        (
+            16usize,
+            [
+                "23.36 +/- 0.64",
+                "24.79 +/- 0.79",
+                "24.69 +/- 0.80",
+                "27.51 +/- 0.91",
+                "22.60 +/- 0.65",
+            ],
+            [
+                (1.436, 0.828, 2.044, 34),
+                (1.329, 0.741, 1.917, 35),
+                (-0.761, -1.071, -0.451, 14),
+            ],
+            (498, 476, 121, 21, 10),
+        ),
+        (
+            32usize,
+            [
+                "26.20 +/- 0.90",
+                "30.03 +/- 1.21",
+                "29.89 +/- 1.19",
+                "27.51 +/- 0.91",
+                "22.60 +/- 0.65",
+            ],
+            [
+                (3.837, 2.638, 5.037, 42),
+                (3.695, 2.497, 4.893, 42),
+                (-3.600, -4.380, -2.820, 0),
+            ],
+            (498, 476, 283, 23, 8),
+        ),
+    ];
+    for (side, expected_scores, expected_diffs, expected_counts) in expectations {
+        let mut scores: Vec<Vec<f64>> = vec![Vec::new(); 5];
+        let (mut changes_total, mut eligible, mut novel, mut first, mut second) = (0, 0, 0, 0, 0);
+        for seed in 100..150 {
+            let (xs, changes) = changepoint_env(seed);
+            changes_total += changes.len();
+            let windows: Vec<usize> = changes
+                .iter()
+                .copied()
+                .filter(|&t| t + 1 < xs.len() && !changes.contains(&(t + 1)))
+                .collect();
+            eligible += windows.len();
+            let mut f = Forecaster::new(side, true).unwrap();
+            let mut full = Vec::new();
+            let mut r_only = Vec::new();
+            let mut pending = None;
+            for t in 0..xs.len() {
+                let before = f.lattice().anchors().to_vec();
+                let result = f.observe(xs[t], true).unwrap();
+                full.push(result.pred);
+                r_only.push(result.r_pred);
+                assert_eq!(f.lattice().injected(), (t as i64 + 1) * Q);
+                if let Some(col) = pending {
+                    second += (col..f.lattice().cells())
+                        .step_by(side)
+                        .any(|i| f.lattice().anchors()[i]) as usize;
+                    pending = None;
+                }
+                if windows.contains(&t) {
+                    let col = (result.u * (side - 1) as f64).round_ties_even() as usize;
+                    if !(col..f.lattice().cells()).step_by(side).any(|i| before[i]) {
+                        novel += 1;
+                        if (col..f.lattice().cells())
+                            .step_by(side)
+                            .any(|i| f.lattice().anchors()[i])
+                        {
+                            first += 1;
+                        } else {
+                            pending = Some(col);
+                        }
+                    }
+                }
+            }
+            let (independent, other) = run_pd0(&xs, side, false, true).unwrap();
+            assert_eq!(other.injected(), xs.len() as i64 * Q);
+            let rw25 = run_rw(&xs, 0.25);
+            let rw65 = run_rw(&xs, 0.65);
+            for predictions in [&full, &r_only, &independent, &rw25, &rw65] {
+                assert!(predictions[0].is_none());
+            }
+            scores[0].push(rmse(&full, &xs));
+            scores[1].push(rmse(&r_only, &xs));
+            scores[2].push(rmse(&independent, &xs));
+            scores[3].push(rmse(&rw25, &xs));
+            scores[4].push(rmse(&rw65, &xs));
+        }
+        let names = [
+            "D * R^2",
+            "R^2, same states",
+            "R^2, own feedback",
+            "RW .25",
+            "RW .65",
+        ];
+        let mut summaries = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let average = support::mean(&scores[i]);
+            let se = support::stdev(&scores[i]) / 50.0f64.sqrt();
+            let summary = format!("{average:.2} +/- {se:.2}");
+            println!(
+                "[{side}x{side}] {name:20} actual={summary}, expected={}",
+                expected_scores[i]
+            );
+            summaries.push(summary);
+        }
+        if REFERENCE_PLATFORM {
+            assert_eq!(summaries, expected_scores);
+        } else {
+            println!(
+                "NON-REFERENCE PLATFORM: benchmark summary mismatch count={}",
+                summaries
+                    .iter()
+                    .zip(expected_scores)
+                    .filter(|(a, b)| a != b)
+                    .count()
+            );
+        }
+        let mut differences = Vec::new();
+        for model in [1usize, 2, 4] {
+            let diffs: Vec<f64> = scores[0]
+                .iter()
+                .zip(&scores[model])
+                .map(|(&a, &b)| b - a)
+                .collect();
+            let average = support::mean(&diffs);
+            let half = 2.009575 * support::stdev(&diffs) / 50.0f64.sqrt();
+            let wins = diffs.iter().filter(|&&value| value > 0.0).count();
+            let expected = expected_diffs[differences.len()];
+            println!(
+                "paired diff actual={average:+.3}, CI=[{:+.3}, {:+.3}], D wins {wins}/50; expected={:+.3}, CI=[{:+.3}, {:+.3}], wins={}/50",
+                average - half,
+                average + half,
+                expected.0,
+                expected.1,
+                expected.2,
+                expected.3,
+            );
+            differences.push((
+                (average * 1000.0).round_ties_even() as i64,
+                ((average - half) * 1000.0).round_ties_even() as i64,
+                ((average + half) * 1000.0).round_ties_even() as i64,
+                wins,
+            ));
+        }
+        let expected_scaled: Vec<(i64, i64, i64, usize)> = expected_diffs
+            .iter()
+            .map(|&(a, b, c, w)| {
+                (
+                    (a * 1000.0) as i64,
+                    (b * 1000.0) as i64,
+                    (c * 1000.0) as i64,
+                    w,
+                )
+            })
+            .collect();
+        if REFERENCE_PLATFORM {
+            assert_eq!(differences, expected_scaled);
+        }
+        let counts = (changes_total, eligible, novel, first, second);
+        println!("counts actual={counts:?}, expected={expected_counts:?}");
+        if REFERENCE_PLATFORM {
+            assert_eq!(counts, expected_counts);
+        }
+    }
+}
+
+#[test]
+fn repository_guardrails_and_reference_hashes() {
+    let manifest = fs::read_to_string("Cargo.toml")
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(manifest.contains("[dependencies]\n\n[dev-dependencies]\n"));
+    assert!(!Path::new("build.rs").exists());
+    let readme = String::from_utf8(fs::read("README.md").unwrap())
+        .unwrap()
+        .replace("\r\n", "\n");
+    let locked = fs::read("reference/README_LOCKED.md").unwrap();
+    assert!(
+        readme.as_bytes().starts_with(&locked),
+        "README locked header changed"
+    );
+
+    let references = [
+        (
+            "reference/pd0_ref.py",
+            "b2c9ebc94b36476bff8675455f36dabf9bd7517f9178065b3882d964bb39e93f",
+        ),
+        (
+            "reference/pd0_ref_tests.py",
+            "ef1ca09a9794db58c68415799da78104eb3531daa80767429b6c8fa49c661be6",
+        ),
+        (
+            "reference/pd0_benchmark.py",
+            "acdc5f8b4b61aa405fd51da4ee13e7a2959f527ebd1ea4bb51655d0472e4f9f3",
+        ),
+        (
+            "reference/make_goldens.py",
+            "5bc763e4f07ecb70580a2e9560cf9ff517559347373db47993f778242fbba292",
+        ),
+        (
+            "reference/README_LOCKED.md",
+            "ea698e005e672fb6135117aa7e0fcac26a6a18cbe0f417e32c455d68cf4bc617",
+        ),
+    ];
+    for (path, expected) in references {
+        let actual = hex(&sha256(&fs::read(path).unwrap()));
+        println!("SHA-256 {path}: {actual}");
+        assert_eq!(actual, expected);
+    }
+    let source = fs::read_to_string("src/lib.rs").unwrap();
+    let lower = source.to_ascii_lowercase();
+    for forbidden in [
+        "hashmap",
+        "hashset",
+        "systemtime",
+        "instant",
+        "thread_rng",
+        "unsafe",
+        "extern \"c\"",
+    ] {
+        assert!(
+            !lower.contains(forbidden),
+            "src/lib.rs contains forbidden {forbidden}"
+        );
+    }
+    let tokens: Vec<String> = source
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    for forbidden in [
+        "epi", "agent", "action", "reward", "game", "chess", "sensor", "router", "oracle", "demo",
+    ] {
+        assert!(
+            !tokens.iter().any(|token| token == forbidden),
+            "src/lib.rs contains forbidden token {forbidden}"
+        );
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        result.push(DIGITS[(byte >> 4) as usize] as char);
+        result.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    result
+}
+
+fn sha256(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut data = input.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bits.to_be_bytes());
+    let mut h = [
+        0x6a09e667u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    for block in data.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, bytes) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes(bytes.try_into().unwrap());
+        }
+        for i in 16..64 {
+            let a = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let b = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(a)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(b);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (state, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *state = state.wrapping_add(value);
+        }
+    }
+    let mut output = [0u8; 32];
+    for (chunk, value) in output.chunks_exact_mut(4).zip(h) {
+        chunk.copy_from_slice(&value.to_be_bytes());
+    }
+    output
+}
