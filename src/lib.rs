@@ -292,7 +292,7 @@ impl PD0Lattice {
         if self.pi.iter().any(|&value| value < 0) {
             return Err(Pd0Error::Invariant("invalid pressure"));
         }
-        if self.anchor_count() > (self.cells() + 1) / 2 {
+        if self.anchor_count() > self.cells().div_ceil(2) {
             return Err(Pd0Error::Invariant("anchor cap exceeded"));
         }
         for i in 0..self.cells() {
@@ -548,7 +548,7 @@ pub mod numeric {
             base.push((product / sum) as i64);
             fractions.push(product % sum);
         }
-        adjust(total, &mut base, fractions, |a, b| a.cmp(&b));
+        adjust(total, &mut base, fractions, |a, b| a.cmp(b));
         base
     }
 
@@ -1048,7 +1048,7 @@ pub mod internals {
         after_erode: &mut dyn FnMut(&PD0Lattice),
         scratch: &mut PD0Scratch,
     ) -> Result<(), Pd0Error> {
-        if !(0.0 <= u && u <= 1.0 && 0.0 <= u_hat && u_hat <= 1.0) {
+        if !((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&u_hat)) {
             return Err(Pd0Error::OutOfRange { u, u_hat });
         }
         m.s.clone_from(&sensory);

@@ -909,8 +909,8 @@ fn trace_goldens_and_exact_stream_replay() {
     ] {
         let mut f = Forecaster::new(side, true).unwrap();
         let mut predictions = Vec::new();
-        for t in 0..xs.len() {
-            let result = f.observe(xs[t], true).unwrap();
+        for (t, &x) in xs.iter().enumerate() {
+            let result = f.observe(x, true).unwrap();
             predictions.push(result.pred);
             if let Some(position) = checkpoints.iter().position(|&checkpoint| checkpoint == t) {
                 let row = expected[position];
@@ -1277,8 +1277,8 @@ fn return_to_a(side: usize, a: f64, b: f64) -> ReturnResult {
     }
     for _ in 0..duration {
         internals::step_event_observed(&mut lattice, b, None, true, &mut |m| {
-            for i in 0..m.cells() {
-                retained[i] = retained[i] && m.anchors()[i] && m.d()[i] == Q;
+            for (i, keep) in retained.iter_mut().enumerate() {
+                *keep &= m.anchors()[i] && m.d()[i] == Q;
             }
         })
         .unwrap();
@@ -1297,8 +1297,8 @@ fn return_to_a(side: usize, a: f64, b: f64) -> ReturnResult {
     let mut refreshed = 0;
     for t in 1..=duration {
         internals::step_event_observed(&mut lattice, a, None, true, &mut |m| {
-            for i in 0..m.cells() {
-                retained[i] = retained[i] && m.anchors()[i] && m.d()[i] == Q;
+            for (i, keep) in retained.iter_mut().enumerate() {
+                *keep &= m.anchors()[i] && m.d()[i] == Q;
             }
         })
         .unwrap();
@@ -1583,9 +1583,9 @@ fn benchmark_50_seed_golden_tables() {
             let mut full = Vec::new();
             let mut r_only = Vec::new();
             let mut pending = None;
-            for t in 0..xs.len() {
+            for (t, &x) in xs.iter().enumerate() {
                 let before = f.lattice().anchors().to_vec();
-                let result = f.observe(xs[t], true).unwrap();
+                let result = f.observe(x, true).unwrap();
                 full.push(result.pred);
                 r_only.push(result.r_pred);
                 assert_eq!(f.lattice().injected(), (t as i64 + 1) * Q);
