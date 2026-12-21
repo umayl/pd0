@@ -283,6 +283,83 @@ fn fsum_terms_matches_fsum_bit_for_bit() {
 }
 
 #[test]
+fn fast_allocations_match_sorted_largest_remainder() {
+    let mut state = 0x2545f4914f6cdd1du64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..200_000u64 {
+        let n = 1 + (next() % 4) as usize;
+        let total = (next() % (1 << 31)) as i64 - (case % 9 == 0) as i64 * (1 << 20);
+        let weights: Vec<i64> = (0..n)
+            .map(|_| match case % 5 {
+                0 => (next() % 4) as i64,
+                1 => (next() % 9) as i64 - 3,
+                _ => (next() % (1 << 31)) as i64,
+            })
+            .collect();
+        let mut out = vec![-7; n];
+        numeric::allocate_int_into(total, &weights, &mut out);
+        assert_eq!(
+            out,
+            numeric::allocate_int(total, &weights),
+            "{total} {weights:?}"
+        );
+    }
+    for case in 0..20_000u64 {
+        let n = 1 + (next() % if case % 10 == 0 { 1100 } else { 300 }) as usize;
+        let weights: Vec<f64> = (0..n)
+            .map(|_| match case % 4 {
+                0 => (next() % 5) as f64,
+                1 => (-((next() % 4000) as f64) / 50.0).exp(),
+                2 => (next() >> 11) as f64 / (1u64 << 53) as f64 - 0.1,
+                _ => [0.0, -0.0, 1.0][(next() % 3) as usize],
+            })
+            .collect();
+        let total = [Q, 1000, 7][(case % 3) as usize];
+        let sum = weights.iter().fold(0.0, |acc, &value| acc + value);
+        let mut expected = vec![0i64; n];
+        if total > 0 && sum > 0.0 {
+            let values: Vec<f64> = weights.iter().map(|&w| total as f64 * w / sum).collect();
+            for (slot, &value) in expected.iter_mut().zip(&values) {
+                *slot = value as i64;
+            }
+            let fractions: Vec<f64> = values
+                .iter()
+                .zip(&expected)
+                .map(|(&value, &base)| value - base as f64)
+                .collect();
+            let remainder = total - expected.iter().sum::<i64>();
+            let mut order: Vec<usize> = (0..n).collect();
+            if remainder >= 0 {
+                order.sort_by(|&a, &b| {
+                    fractions[b]
+                        .partial_cmp(&fractions[a])
+                        .unwrap()
+                        .then(a.cmp(&b))
+                });
+                for &i in order.iter().take(remainder as usize) {
+                    expected[i] += 1;
+                }
+            } else {
+                order.sort_by(|&a, &b| expected[b].cmp(&expected[a]).then(a.cmp(&b)));
+                for &i in order.iter().take((-remainder) as usize) {
+                    expected[i] -= 1;
+                }
+            }
+        }
+        assert_eq!(
+            numeric::allocate_f64(total, &weights),
+            expected,
+            "{weights:?}"
+        );
+    }
+}
+
+#[test]
 fn cached_readouts_match_direct_readouts() {
     let xs = changepoint_env(100).0;
     for side in [4, 8, 16] {
@@ -448,7 +525,7 @@ fn geometry_readout_routing_attention_and_pressure_invariants() {
         assert_eq!(m.r()[i], 0.25 + 0.5 * 0.75);
         s[i] = 0.0;
         internals::curiosity(&mut m, &s);
-        assert_eq!(m.r()[i], 0.0);
+        assert_eq!(m.r()[i], (1.0 - pd0::BETA_C) * (0.25 + 0.5 * 0.75));
         s[i] = 1.0;
         internals::curiosity(&mut m, &s);
         assert_eq!(m.r()[i], 1.0);
@@ -637,52 +714,52 @@ fn trace_goldens_and_exact_stream_replay() {
             0x4f862d5ee78a9bc1,
         ),
         (
-            Some(66.50829449014091),
-            Some(66.33158639785157),
+            Some(61.567350866834246),
+            Some(61.53016646563234),
             0.9708015125392565,
-            2107845577,
-            9703314487,
+            2215089145,
+            9596070919,
             11811160064,
+            5,
             3,
-            4,
-            0x76d753c2dfecaf5b,
-            0x5d9b3e34c5f17adf,
+            0x53e698b02dbb2277,
+            0x47c30b8132bcdebc,
         ),
         (
-            Some(68.33545586745929),
-            Some(66.58089938013147),
+            Some(55.847225848190746),
+            Some(55.61004642702822),
             0.879014614284966,
-            14534521389,
-            40226311635,
+            13958277459,
+            40802555565,
             54760833024,
-            37,
-            2,
-            0xb3de2b02d354aa65,
-            0xde5c559f50a1f55a,
+            38,
+            3,
+            0xbe07e397255f4798,
+            0x535d6203b926f3c3,
         ),
         (
-            Some(57.37267096177885),
-            Some(58.0268756726481),
+            Some(71.17018970658151),
+            Some(77.93128952688477),
             0.20390923805700698,
-            29385262983,
-            79062661241,
+            24165995394,
+            84281928830,
             108447924224,
-            73,
+            78,
             2,
-            0x49a07a02654c0aed,
-            0xe3e9175a1c48b4e4,
+            0x7863df6da538ddb6,
+            0x18ad2635e3a4f6f1,
         ),
         (
-            Some(124.43961167749126),
-            Some(122.19917928222279),
+            Some(119.26425967294652),
+            Some(120.48234589331237),
             0.47355439238625224,
-            94489280512,
-            120259084288,
+            91268055040,
+            123480309760,
             214748364800,
-            112,
+            115,
             1,
-            0x640388e54c61d417,
-            0x08d8c54cb8cad3b6,
+            0xf03ed2c09a9d7651,
+            0x43a1fd58ce394d22,
         ),
     ];
     let expected32 = [
@@ -747,56 +824,56 @@ fn trace_goldens_and_exact_stream_replay() {
             0xd9f07f5e58a42b0a,
         ),
         (
-            Some(74.12375109684373),
-            Some(62.748880810524156),
+            Some(45.46575288098583),
+            Some(46.87678605990187),
             0.879014614284966,
-            14622843857,
-            40137989167,
+            18590414524,
+            36170418500,
             54760833024,
-            34,
+            30,
             4,
-            0xfe1227f8754401ed,
-            0xcca3a0a2aa9c85b5,
+            0xcc8fc1449e288207,
+            0xde1bf99a1b5fc1f2,
         ),
         (
-            Some(43.138779941965865),
-            Some(45.73404535947049),
+            Some(59.27699310822251),
+            Some(68.33283284963267),
             0.20390923805700698,
-            34359478997,
-            74088445227,
+            35433009919,
+            73014914305,
             108447924224,
-            69,
+            68,
             3,
-            0x11abb7090e67280e,
-            0xf0974648a61ee537,
+            0xa704b984c9a27c2d,
+            0x7b5a26fe2e40af84,
         ),
         (
-            Some(125.66953377088208),
-            Some(125.38865058816792),
+            Some(126.58491360227009),
+            Some(126.7858034149768),
             0.47355439238625224,
-            61203053002,
-            153545311798,
+            52612966556,
+            162135398244,
             214748364800,
-            143,
-            2,
-            0x64dfefff144522cb,
-            0x74977e089ec7d60b,
+            151,
+            3,
+            0x5bb81f2cf902ede4,
+            0xdd124c735d880a63,
         ),
     ];
     for (side, expected, expected_pred_fp, expected_sum_k, expected_rmse) in [
         (
             16,
             &expected16[..],
-            0x0775fb8d64974b77,
-            419u64,
-            20.19200555533102,
+            0x3934b99c0674524b,
+            449u64,
+            24.945326268663365,
         ),
         (
             32,
             &expected32[..],
-            0xf6d86a34aae57d3a,
-            631u64,
-            21.162021163890536,
+            0xa8afefca76af14fb,
+            714u64,
+            27.37455212180159,
         ),
     ] {
         let mut f = Forecaster::new(side, true).unwrap();
@@ -851,10 +928,12 @@ fn trace_goldens_and_exact_stream_replay() {
             let (ys, _) = changepoint_env(seed);
             let (preds, lattice) = run_pd0(&ys, side, true, false).unwrap();
             let (expected_rmse, expected_fp) = match (side, seed) {
-                (16, 101) => (24.270999364787663, 0xb69bdd655a07d819),
-                (16, 102) => (18.94942812750069, 0xe382e84995dd77b1),
-                (32, 101) => (24.610638321343465, 0x8f2d631d56ff2769),
-                _ => (19.917178579442957, 0x383c898cc07bdc52),
+                (16, 101) => (21.045101508081952, 0x4847e2ad65bfedab),
+                (16, 102) => (19.177078064805666, 0x02a0c0efca79c1bd),
+                (32, 101) => (25.122872823022636, 0xcd1cc6057fc228ff),
+                // make_goldens.py prints 23.038301953271272: statistics.mean rounds the
+                // exact mean once, fsum(..)/n rounds twice. Prediction fingerprints match.
+                _ => (23.03830195327127, 0xa0542416ef096614),
             };
             golden_float(
                 &format!("seed {seed} side {side} RMSE"),
@@ -966,7 +1045,7 @@ fn stream_invariants_replay_perturbation_and_sweep() {
             assert_eq!(sweep.injected(), (t as i64 + 1) * Q);
             peak = peak.max(sweep.anchor_count());
         }
-        let expected = if side == 16 { 111 } else { 457 };
+        let expected = if side == 16 { 109 } else { 475 };
         golden(&format!("sweep peak N={side}"), peak, expected);
     }
 }
@@ -1276,11 +1355,11 @@ fn behavioral_reversal_return_and_shift_suites() {
                         example.gap,
                         example.first_hit
                     ),
-                    (7, 7, 7, 7, true, 4, 4, 9, Some(1))
+                    (7, 7, 7, 7, true, 7, 7, 9, Some(12))
                 );
-                golden_float("return16 before", example.before, 0.7978922164218032);
-                golden_float("return16 after", example.after, 0.20292844385979478);
-                golden_float("return16 error", example.a_error, 0.04392665789692174);
+                golden_float("return16 before", example.before, 0.7993074768440124);
+                golden_float("return16 after", example.after, 0.5445074142291818);
+                golden_float("return16 error", example.a_error, 5.167611213437727);
             } else {
                 assert_eq!(
                     (
@@ -1294,11 +1373,11 @@ fn behavioral_reversal_return_and_shift_suites() {
                         example.gap,
                         example.first_hit
                     ),
-                    (15, 15, 15, 15, true, 15, 15, 19, Some(1))
+                    (15, 15, 15, 15, true, 15, 15, 19, Some(15))
                 );
-                golden_float("return32 before", example.before, 0.8042581069380382);
-                golden_float("return32 after", example.after, 0.19686082868506885);
-                golden_float("return32 error", example.a_error, 0.10268568923713417);
+                golden_float("return32 before", example.before, 0.8042853194127838);
+                golden_float("return32 after", example.after, 0.49739752217439365);
+                golden_float("return32 error", example.a_error, 9.419323187406203);
             }
         }
 
@@ -1351,9 +1430,9 @@ fn behavioral_reversal_return_and_shift_suites() {
         );
         println!("[{side} A-B-A, 50 seeds] {summary:?}");
         let expected = if side == 16 {
-            (50, 50, 49, 48, 49, 50, 50, 50, Some(1.0), 50)
+            (50, 50, 49, 48, 0, 50, 1, 50, Some(9.0), 8)
         } else {
-            (50, 50, 50, 50, 20, 50, 20, 49, Some(7.0), 43)
+            (50, 50, 50, 50, 0, 43, 0, 47, Some(16.0), 1)
         };
         if REFERENCE_PLATFORM {
             assert_eq!(summary, expected);
@@ -1362,9 +1441,9 @@ fn behavioral_reversal_return_and_shift_suites() {
             println!("NON-REFERENCE PLATFORM mismatch #{count}: A-B-A suite N={side}");
         }
         let gap_buckets: Vec<(usize, usize, usize)> = if side == 16 {
-            vec![(1, 4, 20), (5, 15, 30)]
+            vec![(1, 4, 1), (5, 15, 0)]
         } else {
-            vec![(1, 8, 0), (9, 31, 20)]
+            vec![(1, 8, 0), (9, 31, 0)]
         };
         for (low, high, expected_hits) in gap_buckets {
             let group: Vec<&ReturnResult> = trials
@@ -1427,34 +1506,34 @@ fn benchmark_50_seed_golden_tables() {
         (
             16usize,
             [
-                "23.36 +/- 0.64",
-                "24.79 +/- 0.79",
-                "24.69 +/- 0.80",
+                "28.55 +/- 1.05",
+                "29.86 +/- 1.12",
+                "29.82 +/- 1.11",
                 "27.51 +/- 0.91",
                 "22.60 +/- 0.65",
             ],
             [
-                (1.436, 0.828, 2.044, 34),
-                (1.329, 0.741, 1.917, 35),
-                (-0.761, -1.071, -0.451, 14),
+                (1.316, 1.142, 1.491, 50),
+                (1.268, 1.080, 1.456, 50),
+                (-5.952, -7.047, -4.856, 2),
             ],
-            (498, 476, 121, 21, 10),
+            (498, 476, 116, 24, 8),
         ),
         (
             32usize,
             [
-                "26.20 +/- 0.90",
-                "30.03 +/- 1.21",
-                "29.89 +/- 1.19",
+                "33.90 +/- 1.41",
+                "34.93 +/- 1.45",
+                "34.91 +/- 1.44",
                 "27.51 +/- 0.91",
                 "22.60 +/- 0.65",
             ],
             [
-                (3.837, 2.638, 5.037, 42),
-                (3.695, 2.497, 4.893, 42),
-                (-3.600, -4.380, -2.820, 0),
+                (1.033, 0.874, 1.193, 50),
+                (1.009, 0.756, 1.262, 46),
+                (-11.301, -13.132, -9.469, 0),
             ],
-            (498, 476, 283, 23, 8),
+            (498, 476, 280, 20, 11),
         ),
     ];
     for (side, expected_scores, expected_diffs, expected_counts) in expectations {
@@ -1572,11 +1651,11 @@ fn benchmark_50_seed_golden_tables() {
         }
         let expected_scaled: Vec<(i64, i64, i64, usize)> = expected_diffs
             .iter()
-            .map(|&(a, b, c, w)| {
+            .map(|&(a, b, c, w): &(f64, f64, f64, usize)| {
                 (
-                    (a * 1000.0) as i64,
-                    (b * 1000.0) as i64,
-                    (c * 1000.0) as i64,
+                    (a * 1000.0).round() as i64,
+                    (b * 1000.0).round() as i64,
+                    (c * 1000.0).round() as i64,
                     w,
                 )
             })
@@ -1611,11 +1690,11 @@ fn repository_guardrails_and_reference_hashes() {
     let references = [
         (
             "reference/pd0_ref.py",
-            "b2c9ebc94b36476bff8675455f36dabf9bd7517f9178065b3882d964bb39e93f",
+            "82a1c49ab2ae8dc1b533ce552f498a65b630026da90ff6fc59f89b88e0ccf542",
         ),
         (
             "reference/pd0_ref_tests.py",
-            "ef1ca09a9794db58c68415799da78104eb3531daa80767429b6c8fa49c661be6",
+            "3fde7566545009e6716a7e0231fbcbe7e2290ddfe61c6b7ceabba1be3e1c84ed",
         ),
         (
             "reference/pd0_benchmark.py",

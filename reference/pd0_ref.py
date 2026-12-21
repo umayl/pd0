@@ -86,8 +86,8 @@ class PD0:
 
     # --- phases -------------------------------------------------------------
     def stimulus(self, u):
-        s2 = 2 * self.sigma_s ** 2
-        return [math.exp(-(u - m) ** 2 / s2) for m in self.mu]
+        s2 = 2 * self.sigma_s * self.sigma_s
+        return [math.exp(-((u - m) * (u - m)) / s2) for m in self.mu]
 
     def erode(self):
         for i in range(self.n):
@@ -105,7 +105,8 @@ class PD0:
         winner, best = None, 0.0
         for i in range(self.n):
             x = D[i] / Q
-            incident = (x + EPS * R[i]) ** GAMMA * S[i]
+            lift = x + EPS * R[i]
+            incident = (lift * lift if GAMMA == 2 else lift ** GAMMA) * S[i]
             w = incident * (1 - x * x)
             base.append(incident if self.A[i] and not self.unlocked[i] else w)
             if w > best and not blocked[i] and not self.A[i]:
@@ -198,7 +199,8 @@ class PD0:
         for i, r in enumerate(previous):
             if self.A[i]:
                 kept = r * S[i]
-                updated.append(kept + S[i] * (1 - kept))
+                # A confirmed anchor loses at most a fraction BETA_C of its receptivity per event.
+                updated.append(max(kept + S[i] * (1 - kept), (1 - b) * r))
             else:
                 local = (1 - b) * r + b * S[i] * self.D[i] / Q
                 neighbors = self.nbrs[i]
@@ -211,7 +213,7 @@ class PD0:
         scale = max(r for i, r in enumerate(self.R) if not structural or self.D[i])
         if not scale:
             raise ArithmeticError("No receptivity on the readout support")
-        weights = [(self.D[i] if structural else 1) * (r / scale) ** 2
+        weights = [(self.D[i] if structural else 1) * ((r / scale) * (r / scale))
                    for i, r in enumerate(self.R) if not structural or self.D[i]]
         coords = (mu for i, mu in enumerate(self.mu) if not structural or self.D[i])
         return math.fsum(w * mu for w, mu in zip(weights, coords)) / math.fsum(weights)

@@ -35,7 +35,10 @@ impl std::error::Error for Pd0Error {}
 pub struct PD0Lattice {
     side: usize,
     mu: Vec<f64>,
-    nbrs: Vec<Vec<usize>>,
+    /// Neighbor indices of every cell, concatenated in cell order.
+    nbrs: Vec<usize>,
+    /// `nbrs[nbr_start[i]..nbr_start[i + 1]]` are the neighbors of cell `i`.
+    nbr_start: Vec<usize>,
     d: Vec<i64>,
     r: Vec<f64>,
     anchor: Vec<bool>,
@@ -65,28 +68,30 @@ impl PD0Lattice {
         let mu = (0..n)
             .map(|i| (i % side) as f64 / (side - 1) as f64)
             .collect();
-        let mut nbrs = Vec::with_capacity(n);
+        let mut nbrs = Vec::with_capacity(4 * n);
+        let mut nbr_start = Vec::with_capacity(n + 1);
         for i in 0..n {
             let (row, col) = (i / side, i % side);
-            let mut neighbors = Vec::with_capacity(4);
+            nbr_start.push(nbrs.len());
             if row > 0 {
-                neighbors.push((row - 1) * side + col);
+                nbrs.push((row - 1) * side + col);
             }
             if row + 1 < side {
-                neighbors.push((row + 1) * side + col);
+                nbrs.push((row + 1) * side + col);
             }
             if col > 0 {
-                neighbors.push(row * side + col - 1);
+                nbrs.push(row * side + col - 1);
             }
             if col + 1 < side {
-                neighbors.push(row * side + col + 1);
+                nbrs.push(row * side + col + 1);
             }
-            nbrs.push(neighbors);
         }
+        nbr_start.push(nbrs.len());
         Ok(Self {
             side,
             mu,
             nbrs,
+            nbr_start,
             d: vec![0; n],
             r: vec![1.0 / n as f64; n],
             anchor: vec![false; n],
@@ -110,7 +115,7 @@ impl PD0Lattice {
         &self.mu
     }
     pub fn neighbors(&self, i: usize) -> &[usize] {
-        &self.nbrs[i]
+        &self.nbrs[self.nbr_start[i]..self.nbr_start[i + 1]]
     }
     pub fn d(&self) -> &[i64] {
         &self.d
@@ -148,11 +153,14 @@ impl PD0Lattice {
     }
 
     pub fn stimulus(&self, u: f64) -> Vec<f64> {
-        let s2 = 2.0 * numeric::py_pow(SIGMA_S, 2.0);
+        let s2 = 2.0 * SIGMA_S * SIGMA_S;
         // `mu` depends only on the column, so one row determines every cell.
         let row: Vec<f64> = self.mu[..self.side]
             .iter()
-            .map(|&m| (-numeric::py_pow(u - m, 2.0) / s2).exp())
+            .map(|&m| {
+                let d = u - m;
+                (-(d * d) / s2).exp()
+            })
             .collect();
         (0..self.cells()).map(|i| row[i % self.side]).collect()
     }
@@ -169,7 +177,10 @@ impl PD0Lattice {
         let scale = self.readout_scale(&support)?;
         let squares: Vec<f64> = support
             .iter()
-            .map(|&i| numeric::py_pow(self.r[i] / scale, 2.0))
+            .map(|&i| {
+                let q = self.r[i] / scale;
+                q * q
+            })
             .collect();
         Ok(self.weighted_mean(&support, structural, &squares))
     }
@@ -188,7 +199,10 @@ impl PD0Lattice {
                 let squares: Vec<f64> = self
                     .r
                     .iter()
-                    .map(|&r| numeric::py_pow(r / scale, 2.0))
+                    .map(|&r| {
+                        let q = r / scale;
+                        q * q
+                    })
                     .collect();
                 let picked: Vec<f64> = occupied.iter().map(|&i| squares[i]).collect();
                 (
@@ -249,14 +263,15 @@ impl PD0Lattice {
         }
         for i in 0..self.cells() {
             if self.anchor[i] {
-                if self.nbrs[i].iter().any(|&j| self.anchor[j]) {
+                if self.neighbors(i).iter().any(|&j| self.anchor[j]) {
                     return Err(Pd0Error::Invariant("adjacent anchors"));
                 }
                 if settled {
                     if self.d[i] != Q {
                         return Err(Pd0Error::Invariant("unsaturated anchor"));
                     }
-                    if self.nbrs[i]
+                    if self
+                        .neighbors(i)
                         .iter()
                         .any(|&j| self.defends(i, j) && self.d[j] != 0)
                     {
@@ -277,7 +292,7 @@ impl PD0Lattice {
             + std::mem::size_of::<u64>();
         let transient = self.cells() * std::mem::size_of::<f64>();
         let geometry = self.cells() * std::mem::size_of::<f64>()
-            + self.nbrs.iter().map(Vec::len).sum::<usize>() * std::mem::size_of::<usize>();
+            + self.nbrs.len() * std::mem::size_of::<usize>();
         StateBytes {
             learned,
             persistent,
@@ -366,7 +381,7 @@ impl Forecaster {
                 continue;
             }
             anchor_hit |= self.lattice.anchor[j];
-            moat_hit |= self.lattice.nbrs[j].iter().any(|&i| {
+            moat_hit |= self.lattice.neighbors(j).iter().any(|&i| {
                 self.lattice.anchor[i] && !(self.lattice.unlocked[i] && stimulus[j] > stimulus[i])
             });
         }
@@ -488,6 +503,46 @@ pub mod numeric {
         base
     }
 
+    /// Writes `allocate_int(total, weights)` into `out`, without allocating
+    /// when there are at most four weights and none is negative.
+    pub fn allocate_int_into(total: i64, weights: &[i64], out: &mut [i64]) {
+        assert_eq!(weights.len(), out.len());
+        let sum: i128 = weights.iter().map(|&value| value as i128).sum();
+        if total <= 0 || sum <= 0 {
+            out.fill(0);
+            return;
+        }
+        let product = |i: usize| total as i128 * weights[i] as i128;
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = (product(i) / sum) as i64;
+        }
+        let remainder = total - out.iter().sum::<i64>();
+        let n = out.len();
+        if remainder < 0 || n > 4 {
+            adjust(
+                total,
+                out,
+                (0..n).map(|i| product(i) % sum).collect(),
+                |a, b| a.cmp(b),
+            );
+            return;
+        }
+        // As in `adjust`: an entry gains one unit when fewer than `remainder`
+        // entries precede it by larger fraction, then lower index.
+        let mut fractions = [0i128; 4];
+        for (i, fraction) in fractions[..n].iter_mut().enumerate() {
+            *fraction = product(i) % sum;
+        }
+        for i in 0..n {
+            let ahead = (0..n)
+                .filter(|&k| fractions[k] > fractions[i] || (fractions[k] == fractions[i] && k < i))
+                .count();
+            if (ahead as i64) < remainder {
+                out[i] += 1;
+            }
+        }
+    }
+
     pub fn allocate_f64(total: i64, weights: &[f64]) -> Vec<i64> {
         let sum = weights.iter().fold(0.0, |acc, &value| acc + value);
         if total <= 0 || sum <= 0.0 {
@@ -506,6 +561,20 @@ pub mod numeric {
             // Only membership in the first `remainder` places matters, and the
             // index tie-break makes the order strict, so selection matches a full sort.
             let take = (remainder as usize).min(weights.len());
+            if take > 0 && take < weights.len() && fractions.iter().all(|&f| f >= 0.0) {
+                // For non-negative floats the bit pattern orders like the value
+                // (`+ 0.0` maps -0.0 to 0.0), so the integer keys give the same order.
+                let mut keys: Vec<(u64, usize)> = fractions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &f)| (!(f + 0.0).to_bits(), i))
+                    .collect();
+                keys.select_nth_unstable(take - 1);
+                for &(_, i) in &keys[..take] {
+                    base[i] += 1;
+                }
+                return base;
+            }
             let mut order: Vec<usize> = (0..weights.len()).collect();
             if take > 0 && take < order.len() {
                 order.select_nth_unstable_by(take - 1, |&a, &b| {
@@ -721,11 +790,11 @@ pub mod internals {
             if !m.anchor[i] || m.unlocked[i] {
                 continue;
             }
-            for &j in &m.nbrs[i] {
+            for &j in m.neighbors(i) {
                 blocked[j] = true;
             }
             let mut strongest = i64::MIN;
-            for &j in &m.nbrs[i] {
+            for &j in m.neighbors(i) {
                 if m.mu[j] != m.mu[i] && sensory[j] > strongest {
                     strongest = sensory[j];
                 }
@@ -742,7 +811,13 @@ pub mod internals {
         let mut best = 0.0;
         for i in 0..m.cells() {
             let x = m.d[i] as f64 / Q as f64;
-            let incident = numeric::py_pow(x + super::EPS * m.r[i], super::GAMMA) * s[i];
+            let lift = x + super::EPS * m.r[i];
+            let lift = if super::GAMMA == 2.0 {
+                lift * lift
+            } else {
+                numeric::py_pow(lift, super::GAMMA)
+            };
+            let incident = lift * s[i];
             let w = incident * (1.0 - x * x);
             base.push(if m.anchor[i] && !m.unlocked[i] {
                 incident
@@ -797,11 +872,14 @@ pub mod internals {
             if xj == 0 {
                 continue;
             }
-            let stronger: Vec<usize> = m.nbrs[j]
-                .iter()
-                .copied()
-                .filter(|&i| snapshot[i] > xj && (!m.anchor[i] || m.defends(i, j)))
-                .collect();
+            let (mut found, mut count) = ([0usize; 4], 0);
+            for &i in m.neighbors(j) {
+                if snapshot[i] > xj && (!m.anchor[i] || m.defends(i, j)) {
+                    found[count] = i;
+                    count += 1;
+                }
+            }
+            let stronger = &found[..count];
             if stronger.is_empty() {
                 continue;
             }
@@ -816,8 +894,13 @@ pub mod internals {
             }
             m.d[j] -= strip;
             gross += strip;
-            let weights: Vec<i64> = stronger.iter().map(|&i| snapshot[i] - xj).collect();
-            for (&i, amount) in stronger.iter().zip(numeric::allocate_int(strip, &weights)) {
+            let mut weights = [0i64; 4];
+            for (weight, &i) in weights.iter_mut().zip(stronger) {
+                *weight = snapshot[i] - xj;
+            }
+            let mut shares = [0i64; 4];
+            numeric::allocate_int_into(strip, &weights[..count], &mut shares[..count]);
+            for (&i, &amount) in stronger.iter().zip(&shares[..count]) {
                 incoming[i] += amount;
             }
         }
@@ -840,13 +923,13 @@ pub mod internals {
             }
         }
         for i in 0..m.cells() {
-            if m.d[i] == Q && !m.anchor[i] && !m.nbrs[i].iter().any(|&j| m.anchor[j]) {
+            if m.d[i] == Q && !m.anchor[i] && !m.neighbors(i).iter().any(|&j| m.anchor[j]) {
                 m.anchor[i] = true;
             }
         }
         let mut drained = 0;
         for j in 0..m.cells() {
-            if m.d[j] != 0 && !m.anchor[j] && m.nbrs[j].iter().any(|&i| m.defends(i, j)) {
+            if m.d[j] != 0 && !m.anchor[j] && m.neighbors(j).iter().any(|&i| m.defends(i, j)) {
                 drained += m.d[j];
                 m.d[j] = 0;
             }
@@ -861,13 +944,16 @@ pub mod internals {
         for i in 0..m.cells() {
             if m.anchor[i] {
                 let kept = previous[i] * s[i];
-                updated.push(kept + s[i] * (1.0 - kept));
+                let refreshed = kept + s[i] * (1.0 - kept);
+                // A confirmed anchor loses at most a fraction BETA_C of its receptivity per event.
+                updated.push(refreshed.max((1.0 - super::BETA_C) * previous[i]));
             } else {
                 let local = (1.0 - super::BETA_C) * previous[i]
                     + ((super::BETA_C * s[i]) * m.d[i] as f64) / Q as f64;
-                let nsum = m.nbrs[i].iter().fold(0.0, |sum, &j| sum + previous[j]);
+                let neighbors = m.neighbors(i);
+                let nsum = neighbors.iter().fold(0.0, |sum, &j| sum + previous[j]);
                 updated.push(
-                    (1.0 - super::BETA_C) * local + (super::BETA_C * nsum) / m.nbrs[i].len() as f64,
+                    (1.0 - super::BETA_C) * local + (super::BETA_C * nsum) / neighbors.len() as f64,
                 );
             }
         }

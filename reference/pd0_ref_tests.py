@@ -5,7 +5,7 @@ import random
 from statistics import median
 
 from pd0_benchmark import changepoint_env
-from pd0_ref import PD0, Q, allocate, pd0_events, run_pd0
+from pd0_ref import BETA_C, PD0, Q, allocate, pd0_events, run_pd0
 
 
 class Probe(PD0):
@@ -62,7 +62,7 @@ def check_attention(n):
     assert m.R[i] == 0.25 + 0.5 * 0.75
     s[i] = 0.0
     m.curiosity(s)
-    assert m.R[i] == 0.0  # one fully mismatched event releases anchor attention
+    assert m.R[i] == (1 - BETA_C) * (0.25 + 0.5 * 0.75)  # one mismatched event costs at most BETA_C
     s[i] = 1.0
     m.curiosity(s)
     assert m.R[i] == 1.0
