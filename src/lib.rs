@@ -31,6 +31,26 @@ impl fmt::Display for Pd0Error {
 
 impl std::error::Error for Pd0Error {}
 
+/// Temporary settling buffers, reusable across independent lattices and sizes.
+#[derive(Debug, Clone, Default)]
+pub struct PD0Scratch {
+    snapshot: Vec<i64>,
+    incoming: Vec<i64>,
+}
+
+impl PD0Scratch {
+    pub fn with_capacity(cells: usize) -> Self {
+        Self {
+            snapshot: Vec::with_capacity(cells),
+            incoming: Vec::with_capacity(cells),
+        }
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        (self.snapshot.capacity() + self.incoming.capacity()) * std::mem::size_of::<i64>()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PD0Lattice {
     side: usize,
@@ -244,6 +264,20 @@ impl PD0Lattice {
         internals::step_event_observed(self, u, u_hat, check, &mut |_| {})
     }
 
+    /// Step a normalized input with its pre-event prediction and return the next
+    /// structural prediction. No hit diagnostics or receptivity-only forecast.
+    pub fn observe_scalar(
+        &mut self,
+        u: f64,
+        u_hat: f64,
+        check: bool,
+        scratch: &mut PD0Scratch,
+    ) -> Result<f64, Pd0Error> {
+        let sensory = self.stimulus(u);
+        internals::step_with_stimulus(self, u, u_hat, sensory, check, &mut |_| {}, scratch)?;
+        self.readout(true)
+    }
+
     pub fn check(&self, settled: bool) -> Result<(), Pd0Error> {
         let mass: i64 = self.d.iter().copied().sum();
         if mass + self.reservoir != self.injected {
@@ -340,6 +374,30 @@ pub struct Observation {
 /// Backwards-compatible name for [`Observation`].
 pub type Forecast = Observation;
 
+/// Extend running bounds using the same strict comparisons as `Forecaster`.
+/// Returns the normalized input and updated bounds, in that order.
+pub fn normalize(x: f64, bounds: Option<(f64, f64)>) -> Result<(f64, (f64, f64)), Pd0Error> {
+    if !x.is_finite() {
+        return Err(Pd0Error::NonFinite(x));
+    }
+    let (mut low, mut high) = bounds.unwrap_or((x, x));
+    if !(low.is_finite() && high.is_finite() && low <= high) {
+        return Err(Pd0Error::Invariant("invalid normalization bounds"));
+    }
+    if x < low {
+        low = x;
+    }
+    if x > high {
+        high = x;
+    }
+    let u = if high > low {
+        (x - low) / (high - low)
+    } else {
+        0.5
+    };
+    Ok((u, (low, high)))
+}
+
 impl Forecaster {
     pub fn new(side: usize, use_d: bool) -> Result<Self, Pd0Error> {
         Ok(Self {
@@ -398,9 +456,7 @@ impl Forecaster {
     }
 
     fn advance(&mut self, x: f64, check: bool, cache: bool) -> Result<Observation, Pd0Error> {
-        if !x.is_finite() {
-            return Err(Pd0Error::NonFinite(x));
-        }
+        let (u, (low, high)) = normalize(x, self.bounds())?;
         let u_hat = self.u_hat()?;
         self.next_u_hat = None;
         let r_only = match (self.use_d, self.next_r_only.take()) {
@@ -416,28 +472,21 @@ impl Forecaster {
             (Some(low), Some(high)) => Some(low + r_only * (high - low)),
             _ => None,
         };
-        self.low = Some(match self.low {
-            Some(low) if x < low => x,
-            Some(low) => low,
-            None => x,
-        });
-        self.high = Some(match self.high {
-            Some(high) if x > high => x,
-            Some(high) => high,
-            None => x,
-        });
-        let low = self.low.unwrap();
-        let high = self.high.unwrap();
-        let u = if high > low {
-            (x - low) / (high - low)
-        } else {
-            0.5
-        };
+        self.low = Some(low);
+        self.high = Some(high);
         let sensory = self.lattice.stimulus(u);
         let (anchor_hit, moat_hit) = self.input_hits(&sensory);
         let energy_before: i64 = self.lattice.d.iter().sum();
         let reservoir_before = self.lattice.reservoir;
-        internals::step_with_stimulus(&mut self.lattice, u, u_hat, sensory, check, &mut |_| {})?;
+        internals::step_with_stimulus(
+            &mut self.lattice,
+            u,
+            u_hat,
+            sensory,
+            check,
+            &mut |_| {},
+            &mut PD0Scratch::default(),
+        )?;
         let energy_after: i64 = self.lattice.d.iter().sum();
         if cache {
             if self.use_d {
@@ -758,7 +807,7 @@ pub mod numeric {
 
 #[doc(hidden)]
 pub mod internals {
-    use super::{numeric, PD0Lattice, Pd0Error, Q};
+    use super::{numeric, PD0Lattice, PD0Scratch, Pd0Error, Q};
 
     pub struct RawMut<'a> {
         pub d: &'a mut [i64],
@@ -864,8 +913,14 @@ pub mod internals {
     }
 
     pub fn siphon(m: &mut PD0Lattice) -> i64 {
-        let snapshot = m.d.clone();
-        let mut incoming = vec![0i64; m.cells()];
+        siphon_with_scratch(m, &mut PD0Scratch::default())
+    }
+
+    fn siphon_with_scratch(m: &mut PD0Lattice, scratch: &mut PD0Scratch) -> i64 {
+        let PD0Scratch { snapshot, incoming } = scratch;
+        snapshot.clone_from(&m.d);
+        incoming.resize(m.cells(), 0);
+        incoming.fill(0);
         let mut gross = 0;
         for j in 0..m.cells() {
             let xj = snapshot[j];
@@ -972,7 +1027,15 @@ pub mod internals {
             None => m.readout(true)?,
         };
         let sensory = m.stimulus(u);
-        step_with_stimulus(m, u, u_hat, sensory, check, after_erode)
+        step_with_stimulus(
+            m,
+            u,
+            u_hat,
+            sensory,
+            check,
+            after_erode,
+            &mut PD0Scratch::default(),
+        )
     }
 
     /// Runs one event with `sensory == m.stimulus(u)` already computed by the caller.
@@ -983,6 +1046,7 @@ pub mod internals {
         sensory: Vec<f64>,
         check: bool,
         after_erode: &mut dyn FnMut(&PD0Lattice),
+        scratch: &mut PD0Scratch,
     ) -> Result<(), Pd0Error> {
         if !(0.0 <= u && u <= 1.0 && 0.0 <= u_hat && u_hat <= 1.0) {
             return Err(Pd0Error::OutOfRange { u, u_hat });
@@ -1000,7 +1064,7 @@ pub mod internals {
         let mut k = 0u32;
         loop {
             k += 1;
-            let mut gross = siphon(m);
+            let mut gross = siphon_with_scratch(m, scratch);
             if check {
                 m.check(false)?;
             }

@@ -53,6 +53,8 @@ In the example, observing `42.0` establishes both bounds at `42.0`. The predicti
 
 For already normalized inputs, `PD0Lattice::step_event(u, u_hat, check)` accepts `u` and an optional prediction on `[0, 1]`. Use `check = true` to check invariants during updates. For a finite slice of raw observations, `run_pd0` returns the sequence of predictions and the final lattice. The public API is in [src/lib.rs](src/lib.rs).
 
+For a bank of structural forecasts, `normalize(x, bounds)` returns `(u, updated_bounds)`. Start each stream with `bounds = None` and `u_hat = lattice.readout(true)?`. `lattice.observe_scalar(u, u_hat, check, &mut scratch)?` steps the same event and returns **the next normalized prediction**. Keep that prediction and the updated bounds per stream. A `PD0Scratch::default()` can be reused across streams; it holds no learned state. This path omits the second readout and hit/energy diagnostics, not mass weighting or anchor dynamics. The settle count remains available via `last_settle()`.
+
 ### I.B. Preview without committing an observation
 
 `peek(x, check)` simulates the same event as `observe(x, check)`, but on a clone. It returns an `Observation` with the same prediction and normalized input, plus the simulated settle count `k`, the change in cell-held mass (`energy_delta`), the change in reservoir mass (`reservoir_delta`), and two pre-event flags:

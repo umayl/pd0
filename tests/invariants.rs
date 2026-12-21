@@ -360,6 +360,37 @@ fn fast_allocations_match_sorted_largest_remainder() {
 }
 
 #[test]
+fn scalar_steps_match_structural_forecaster_with_shared_scratch() {
+    let mut scratch = pd0::PD0Scratch::default();
+    for side in [4, 16, 3] {
+        let mut full = Forecaster::new(side, true).unwrap();
+        let mut scalar = PD0Lattice::new(side).unwrap();
+        let mut bounds = None;
+        let mut hat = scalar.readout(true).unwrap();
+        for x in [0.0, -0.0, 2.0, -3.0, 1.0, 1.0, 8.0]
+            .into_iter()
+            .cycle()
+            .take(40)
+        {
+            let expected = full.observe(x, true).unwrap();
+            let (u, next) = pd0::normalize(x, bounds).unwrap();
+            assert_eq!(u.to_bits(), expected.u.to_bits());
+            assert_eq!(hat.to_bits(), expected.u_hat.to_bits());
+            hat = scalar.observe_scalar(u, hat, true, &mut scratch).unwrap();
+            bounds = Some(next);
+            assert_eq!(
+                full_state_fingerprint(&scalar),
+                full_state_fingerprint(full.lattice())
+            );
+            assert_eq!(
+                hat.to_bits(),
+                full.lattice().readout(true).unwrap().to_bits()
+            );
+        }
+    }
+}
+
+#[test]
 fn cached_readouts_match_direct_readouts() {
     let xs = changepoint_env(100).0;
     for side in [4, 8, 16] {
