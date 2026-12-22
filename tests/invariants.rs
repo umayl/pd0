@@ -1737,7 +1737,7 @@ fn repository_guardrails_and_reference_hashes() {
         ),
         (
             "reference/README_LOCKED.md",
-            "ea698e005e672fb6135117aa7e0fcac26a6a18cbe0f417e32c455d68cf4bc617",
+            "dddc9f490f5807c508406b7250c3776a9a70107a85a945ceecba233590f74515",
         ),
     ];
     for (path, expected) in references {

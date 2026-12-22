@@ -35,7 +35,7 @@ stream retain a peak through noise and still move it when the evidence persists?
 `pd0` is a Rust library for streams of scalar observations. Use `Forecaster` when the observations are in their original units, or `PD0Lattice` when you already have normalized inputs. The crate uses only the Rust standard library, including in its tests; Python is only needed to rerun the reference.
 
 ```sh
-cargo add --git https://github.com/umayl/pd0 --tag v0.3.0 pd0
+cargo add --git https://github.com/umayl/pd0 --tag v0.4.0 pd0
 ```
 
 ```rust
@@ -158,6 +158,8 @@ updates or pretrained model files.
 ## IV. Verified results (Rust)
 
 The behavioral and benchmark values below were measured with `cargo test --release -- --nocapture` on `x86_64-pc-windows-msvc`, rustc 1.99.1, at `pd0 v0.3.0`. Rust values are printed next to the Python reference values, which were regenerated with the v0.3.0 rule and match bit for bit. The `peek` API added in v0.2.0 is validated separately by the release test suite.
+
+**What changed in v0.4.0.** No value below. v0.4.0 adds `PD0Scratch`, `observe_scalar` and `normalize` for banks of structural forecasts, and moves settling scratch out of each lattice so many lattices can share it. The Python reference still matches bit for bit.
 
 **What changed in v0.3.0.** Two changes alter results; the rest are bit-exact speedups.
 
