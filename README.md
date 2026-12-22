@@ -11,6 +11,25 @@ Most learning systems treat memory as an open field of weights updated globally�
 
 What follows is the resulting primitive: `PD0Lattice` (**Perception / Determination / Zero-Moats**), a deterministic, integer-conserving 2D lattice that learns continuously in ~4 KB of memory without backpropagation or fitted hyperparameters.
 
+**What the 4 KB measures.** At 16×16, mass `D` and receptivity `R` together occupy
+**4,096 bytes**. That is the learned state, not the whole allocation. A new lattice
+requested 21,000 heap bytes plus 256 inline bytes on the measured 64-bit build
+([accounting](#v-memory-footprint)).
+
+The question this implementation tests is narrower than the analogy above: can a
+stream retain a peak through noise and still move it when the evidence persists?
+
+- **Memory.** Each observation adds `Q` integer quanta. Mass in the cells plus the
+  reservoir must equal all mass injected so far. A locked anchor keeps its edge
+  neighbors empty. Repeated pressure can unlock it.
+- **Refusal has a cost.** In the [50-seed controls](#iva-behavioral-suites), noise
+  caused no demotions. At 32×32, none of the adjacent shifts unlocked the old anchor
+  either. Both simpler delta-rule baselines beat the lattice on the piecewise-constant
+  forecasting benchmark.
+- **Composition.** [`epi`](https://github.com/umayl/epi) puts a lattice on each
+  signal and pairwise gap. Its trust decision emerges from comparing those forecasts;
+  `pd0` itself knows nothing about channels, objects or actions.
+
 ## I. Quick start
 
 `pd0` is a Rust library for streams of scalar observations. Use `Forecaster` when the observations are in their original units, or `PD0Lattice` when you already have normalized inputs. The crate uses only the Rust standard library, including in its tests; Python is only needed to rerun the reference.
@@ -124,7 +143,9 @@ The normalized prediction is the weighted mean of the supported cells' coordinat
 
 ## III. Constants
 
-These are *prescribed structural constants*, not fitted values.
+These are fixed model choices, not values fitted during observation. The caller
+also chooses the side length and readout. There are no neural weights, gradient
+updates or pretrained model files.
 
 | Constant | Value | Role |
 |---|---:|---|
@@ -217,13 +238,32 @@ Measured by `state_bytes()`:
 | 16 | 4,096 B | 6,684 B | 2,048 B | 9,728 B |
 | 32 | 16,384 B | 26,652 B | 8,192 B | 39,936 B |
 
-The approximately 4 KB figure for 16×16 refers to the learned `D` and `R` arrays only. The persistent figure already includes those arrays, plus `Pi`, anchors, `unlocked`, the reservoir, and counters. The transient figure counts the stored stimulus, which is recomputed each event. Geometry counts coordinates and neighbor indices, which are derivable from `N`. These are logical state sizes, not peak memory or allocator accounting: temporary work arrays, unused capacity, and allocation overhead are not included.
+Persistent includes `D` and `R`, pressure, anchors, `unlocked`, the reservoir and
+counters. Transient counts the stored stimulus. Geometry counts coordinates and
+used neighbor indices, not the row offsets or spare capacity.
+
+For a separate allocation check, a counting wrapper around Rust's system allocator
+measured live requested bytes immediately before and after `PD0Lattice::new`.
+`size_of_val` measured the inline struct. These are **alternative** counts, not
+bytes to add to the table above.
+
+| Side | Live heap | Inline | Total |
+|---:|---:|---:|---:|
+| 16 | 21,000 B | 256 B | 21,256 B |
+| 32 | 83,976 B | 256 B | 84,232 B |
+
+Measured on 64-bit Windows, Rust 1.99.1, revision `4675be0`. Excludes allocator
+metadata, scratch space and process overhead. `PD0Scratch::with_capacity(N*N)`
+reserves two more `i64` arrays; a sequential caller can reuse them across lattices.
 
 `injected` is an `i64` and overflows after about 8.6 × 10⁹ events; with release overflow checks enabled, that overflow panics.
 
 ### V.A. Speed
 
-Mean time per `Forecaster::observe(x, false)` with `use_d = true`, over 20,000 events of a noisy two-sine stream (best of three runs), and the time to clone the lattice, as `peek` does. Measured on an Intel Core i5-8400T, rustc 1.99.1, `--release`, single thread.
+Historical measurements, not a current latency guarantee: mean time per
+`Forecaster::observe(x, false)` with `use_d = true`, over 20,000 events of a noisy
+two-sine stream (best of three runs), and the time to clone the lattice, as `peek`
+does. Intel Core i5-8400T, rustc 1.99.1, `--release`, single thread.
 
 | Side N | v0.2.1 observe | v0.3.0 observe | v0.2.1 clone | v0.3.0 clone |
 |---:|---:|---:|---:|---:|
@@ -231,7 +271,8 @@ Mean time per `Forecaster::observe(x, false)` with `use_d = true`, over 20,000 e
 | 16 | 40.4 µs | 21.3 µs | 19.7 µs | 1.1 µs |
 | 32 | 148 µs | 79 µs | 83 µs | 3.2 µs |
 
-Most of the clone speedup comes from storing neighbors in one flat array instead of one vector per cell. Of the remaining per-event time, roughly half is injection, dominated by the two largest-remainder allocations over all cells. Worst-case single-event times on a desktop OS are dominated by scheduler noise and are not reported here.
+The current implementation stores neighbors in one flat array. These timings do
+not isolate the effect of that change or bound worst-case latency.
 
 ## VI. Known limitations
 
@@ -259,3 +300,14 @@ python -B pd0_ref_tests.py
 python -B pd0_benchmark.py
 python -B make_goldens.py
 ```
+
+## Conclusion
+
+Conservation makes every update accountable. The same mechanism that preserves
+a peak through noise can delay a real change. The [tests](tests/invariants.rs)
+measure both, rather than treating persistence itself as predictive accuracy.
+
+## Acknowledgements
+
+The [reference implementation](reference/) supplies the independent numerical
+fixtures for the Rust port.
