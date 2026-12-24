@@ -7,7 +7,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use support::{
-    changepoint_env, fp_f64, fp_int, full_state_fingerprint, median, rmse, run_rw, PyRandom,
+    changepoint_env, fp_f64, fp_int, full_state_fingerprint, median, par_map, rmse, run_rw,
+    PyRandom,
 };
 
 const REFERENCE_PLATFORM: bool = cfg!(all(
@@ -233,6 +234,7 @@ fn fsum_terms_matches_fsum_bit_for_bit() {
     };
     let half_ulp = |a: f64| (f64::from_bits(a.abs().to_bits() + 1) - a.abs()) / 2.0;
     let mut checked = 0usize;
+    let mut batch = Vec::new();
     for case in 0..400_000u64 {
         let n = 1 + (next() % 72) as usize;
         let spread = [2, 8, 60, 200][(case % 4) as usize] as i64;
@@ -267,10 +269,17 @@ fn fsum_terms_matches_fsum_bit_for_bit() {
             4 if n > 1 => xs[1] = -xs[0] * (1.0 + f64::EPSILON * (next() % 4) as f64),
             _ => {}
         }
-        let expected = numeric::fsum(xs.iter().copied()).to_bits();
-        let actual = numeric::fsum_terms(xs.len(), |k| xs[k]).to_bits();
-        assert_eq!(actual, expected, "fsum_terms differs on {xs:?}");
-        checked += 1;
+        // Generation consumes one random stream in order; only the checks run in parallel.
+        batch.push(xs);
+        if batch.len() == 8192 || case == 399_999 {
+            checked += par_map(&batch, |xs| {
+                let expected = numeric::fsum(xs.iter().copied()).to_bits();
+                let actual = numeric::fsum_terms(xs.len(), |k| xs[k]).to_bits();
+                assert_eq!(actual, expected, "fsum_terms differs on {xs:?}");
+            })
+            .len();
+            batch.clear();
+        }
     }
     assert_eq!(numeric::fsum_terms(0, |_| 1.0).to_bits(), 0f64.to_bits());
     assert_eq!(numeric::fsum_terms(1, |_| -0.0).to_bits(), 0f64.to_bits());
@@ -1189,16 +1198,19 @@ fn reversal(
 }
 
 fn reversal_suite(side: usize) {
-    let mut adjacent = Vec::new();
-    let mut noise = Vec::new();
-    for seed in 100..150 {
+    let seeds: Vec<i64> = (100..150).collect();
+    let (adjacent, noise): (Vec<_>, Vec<_>) = par_map(&seeds, |&seed| {
         let mut random = PyRandom::new(seed);
         let left = random.randrange(side) * side + random.randrange(side - 1);
         let direction = random.choice(&[-1isize, 1]);
         let start = if direction == 1 { left } else { left + 1 };
-        adjacent.push(reversal(side, "adjacent", seed, Some(start), direction));
-        noise.push(reversal(side, "noise", seed, Some(start), direction));
-    }
+        (
+            reversal(side, "adjacent", seed, Some(start), direction),
+            reversal(side, "noise", seed, Some(start), direction),
+        )
+    })
+    .into_iter()
+    .unzip();
     let unlocks: Vec<f64> = adjacent
         .iter()
         .filter_map(|r| r.unlock.map(|v| v as f64))
@@ -1453,15 +1465,15 @@ fn behavioral_reversal_return_and_shift_suites() {
             }
         }
 
-        let mut trials = Vec::new();
-        for seed in 100..150 {
+        let seeds: Vec<i64> = (100..150).collect();
+        let trials = par_map(&seeds, |&seed| {
             let [a, b] = PyRandom::new(seed).sample2(side);
-            trials.push(return_to_a(
+            return_to_a(
                 side,
                 a as f64 / (side - 1) as f64,
                 b as f64 / (side - 1) as f64,
-            ));
-        }
+            )
+        });
         let acquired_a = trials.iter().filter(|t| t.original > 0).count();
         let acquired_b = trials.iter().filter(|t| t.b_anchors > 0).count();
         let refreshed = trials.iter().filter(|t| t.refreshed > 0).count();
@@ -1609,17 +1621,15 @@ fn benchmark_50_seed_golden_tables() {
         ),
     ];
     for (side, expected_scores, expected_diffs, expected_counts) in expectations {
-        let mut scores: Vec<Vec<f64>> = vec![Vec::new(); 5];
-        let (mut changes_total, mut eligible, mut novel, mut first, mut second) = (0, 0, 0, 0, 0);
-        for seed in 100..150 {
+        let seeds: Vec<i64> = (100..150).collect();
+        let runs = par_map(&seeds, |&seed| {
             let (xs, changes) = changepoint_env(seed);
-            changes_total += changes.len();
             let windows: Vec<usize> = changes
                 .iter()
                 .copied()
                 .filter(|&t| t + 1 < xs.len() && !changes.contains(&(t + 1)))
                 .collect();
-            eligible += windows.len();
+            let (mut novel, mut first, mut second) = (0, 0, 0);
             let mut f = Forecaster::new(side, true).unwrap();
             let mut full = Vec::new();
             let mut r_only = Vec::new();
@@ -1658,12 +1668,22 @@ fn benchmark_50_seed_golden_tables() {
             for predictions in [&full, &r_only, &independent, &rw25, &rw65] {
                 assert!(predictions[0].is_none());
             }
-            scores[0].push(rmse(&full, &xs));
-            scores[1].push(rmse(&r_only, &xs));
-            scores[2].push(rmse(&independent, &xs));
-            scores[3].push(rmse(&rw25, &xs));
-            scores[4].push(rmse(&rw65, &xs));
+            (
+                [&full, &r_only, &independent, &rw25, &rw65].map(|p| rmse(p, &xs)),
+                [changes.len(), windows.len(), novel, first, second],
+            )
+        });
+        let mut scores: Vec<Vec<f64>> = vec![Vec::new(); 5];
+        let mut totals = [0usize; 5];
+        for (seed_scores, seed_counts) in runs {
+            for (series, score) in scores.iter_mut().zip(seed_scores) {
+                series.push(score);
+            }
+            for (total, count) in totals.iter_mut().zip(seed_counts) {
+                *total += count;
+            }
         }
+        let [changes_total, eligible, novel, first, second] = totals;
         let names = [
             "D * R^2",
             "R^2, same states",
@@ -1784,6 +1804,68 @@ fn event_throughput() {
                 println!("side={side} {name} scalar={scalar} ns/event={ns} passes={passes}");
             }
         }
+    }
+}
+
+fn scalar_stream(side: usize, xs: &[f64]) -> (f64, u64) {
+    let mut scratch = pd0::PD0Scratch::with_capacity(side * side);
+    let mut m = PD0Lattice::new(side).unwrap();
+    let mut bounds = None;
+    let mut hat = m.readout(true).unwrap();
+    for &x in xs {
+        let (u, next) = pd0::normalize(x, bounds).unwrap();
+        bounds = Some(next);
+        hat = m.observe_scalar(u, hat, false, &mut scratch).unwrap();
+    }
+    (hat, m.total_settle())
+}
+
+#[test]
+fn independent_lattices_run_on_threads_bit_for_bit() {
+    fn shareable<T: Send + Sync>() {}
+    shareable::<PD0Lattice>();
+    shareable::<pd0::PD0Scratch>();
+    shareable::<Forecaster>();
+
+    let seeds: Vec<i64> = (100..150).collect();
+    let run = |&seed: &i64| {
+        let xs = changepoint_env(seed).0;
+        let mut f = Forecaster::new(8, true).unwrap();
+        let u_hats: Vec<f64> = xs
+            .iter()
+            .map(|&x| f.observe(x, false).unwrap().u_hat)
+            .collect();
+        let (hat, passes) = scalar_stream(8, &xs);
+        (fp_f64(&u_hats), fp_int(f.lattice()), hat.to_bits(), passes)
+    };
+    let serial: Vec<_> = seeds.iter().map(run).collect();
+    assert_eq!(par_map(&seeds, run), serial);
+}
+
+#[test]
+#[ignore = "multi-threaded release timing, not a correctness threshold"]
+fn parallel_event_throughput() {
+    use std::time::Instant;
+
+    let streams: Vec<_> = (100..150).map(|seed| changepoint_env(seed).0).collect();
+    let events: usize = streams.iter().map(Vec::len).sum();
+    let workers = std::thread::available_parallelism().map_or(1, |count| count.get());
+    for side in [4, 8, 16, 32] {
+        let run = |xs: &Vec<f64>| scalar_stream(side, xs);
+        let start = Instant::now();
+        let serial: Vec<_> = streams.iter().map(run).collect();
+        let serial_ns = start.elapsed().as_nanos() / events as u128;
+        let start = Instant::now();
+        let parallel = par_map(&streams, run);
+        let parallel_ns = start.elapsed().as_nanos() / events as u128;
+        assert!(serial
+            .iter()
+            .zip(&parallel)
+            .all(|(a, b)| a.0.to_bits() == b.0.to_bits() && a.1 == b.1));
+        println!(
+            "side={side} short workers={workers} serial ns/event={serial_ns} parallel ns/event={parallel_ns} speedup={:.2}x",
+            serial_ns as f64 / parallel_ns as f64
+        );
     }
 }
 

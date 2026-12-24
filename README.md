@@ -267,6 +267,10 @@ across lattices. `Forecaster::observe` uses temporary scratch for each call.
 
 ### V.A. Speed
 
+**Benchmark CPU: Intel Core i5-8400T** (6 cores, 6 threads, 1.70 GHz base).
+The first table uses one thread. The second measures independent streams
+on all six cores of the same machine.
+
 **Same inputs, different histories.** Start a fresh lattice for
 each of the 50 benchmark streams, or carry one lattice and its running bounds
 through all 10,000 observations. At 32×32 the first workload takes 33,313 settle
@@ -298,9 +302,36 @@ cargo test --release --test invariants event_throughput -- --ignored --nocapture
 
 Each entry is the median of five run means, alternating which build ran first.
 Both builds used the same timing test, `changepoint_env` seeds 100–149, one
-thread, rustc 1.99.1 on `x86_64-pc-windows-msvc`, Intel Core i5-8400T. Timing
+thread, rustc 1.99.1 on `x86_64-pc-windows-msvc`. Timing
 includes model initialization, not stream generation or scalar scratch reservation.
 These are throughput measurements, not bounds on a single event's latency.
+
+**Many lattices at once.** One event is a chain of dependent phases (inject,
+erode, settle until quiet, read out) that takes about 1–110 µs here, too short
+to split across threads, and pd0 has no dependencies to supply a thread pool.
+Parallelism belongs one level up. `PD0Lattice`, `PD0Scratch` and `Forecaster`
+are `Send + Sync`, lattices share no state, and each worker keeps its own
+scratch. A [test](tests/invariants.rs) runs the 50 benchmark streams on worker
+threads and checks every forecast, settle count and final state against the
+serial run bit for bit.
+
+Same 50 × 200 `observe_scalar` workload, one lattice per stream, streams pulled
+from a shared counter by six worker threads. Median of five runs:
+
+| Side | 1 thread, ns/event | 6 threads, ns/event | Throughput |
+|---:|---:|---:|---:|
+| 4 | 1,301 | 437 | 2.97× |
+| 8 | 4,253 | 1,044 | 4.07× |
+| 16 | 19,954 | 4,041 | 4.94× |
+| 32 | 112,472 | 23,845 | 4.72× |
+
+```text
+cargo test --release --test invariants parallel_event_throughput -- --ignored --nocapture
+```
+
+Each stream reserves its own scratch. Small lattices scale less: a 4×4 stream
+finishes in about a quarter of a millisecond, so thread start-up and memory
+traffic take a larger share.
 
 ### V.B. What the lattice can skip
 
@@ -474,7 +505,7 @@ depend on the new input.
 
 ## VIII. Reproducing the reference
 
-Run the Rust suite with `cargo test --release -- --nocapture` to see the measured and expected values. The [invariant suite](tests/invariants.rs) checks conservation, anchor/moat rules, replay of the same stream, and that perturbing an observation cannot change any prediction already made before that value was seen. It also checks the locked README prefix and the exact bytes of all five [reference files](reference/).
+Run the Rust suite with `cargo test --release -- --nocapture` to see the measured and expected values. The [invariant suite](tests/invariants.rs) checks conservation, anchor/moat rules, replay of the same stream, and that perturbing an observation cannot change any prediction already made before that value was seen. It also checks the locked README prefix and the exact bytes of all five [reference files](reference/). The 50-seed reversal, return and benchmark suites, and the `fsum_terms` checks, spread independent seeds or vectors across all cores and fold the results back in order, so the printed values do not depend on the thread count.
 
 The reference target is `x86_64-pc-windows-msvc`. On other targets the suite still enforces structural invariants, but reports differences from platform-dependent goldens instead of treating them as invariant failures. The bitwise results depend on the platform math library; even Windows runtime updates or a different CPU math path can affect those comparisons.
 

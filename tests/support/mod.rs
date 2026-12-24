@@ -1,8 +1,44 @@
 use pd0::numeric::{fsum, py_pow};
 use pd0::PD0Lattice;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
+
+/// Maps independent items on all available cores and returns results in input order.
+/// Workers pull the next index from a shared counter, so uneven items still balance.
+pub fn par_map<I: Sync, T: Send>(items: &[I], f: impl Fn(&I) -> T + Sync) -> Vec<T> {
+    let workers = thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, T)> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(k) else {
+                            break out;
+                        };
+                        out.push((k, f(item)));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("worker panicked"))
+            .collect()
+    });
+    done.sort_unstable_by_key(|&(k, _)| k);
+    done.into_iter().map(|(_, value)| value).collect()
+}
 
 pub struct PyRandom {
     mt: [u32; 624],
