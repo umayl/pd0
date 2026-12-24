@@ -256,11 +256,81 @@ bytes to add to the table above.
 
 Measured on 64-bit Windows, Rust 1.99.1, revision `4675be0`. Excludes allocator
 metadata, scratch space and process overhead. `PD0Scratch::with_capacity(N*N)`
-reserves two more `i64` arrays; a sequential caller can reuse them across lattices.
+now reserves the transfer buffers, a settling mask, injection weights, ranking
+keys and blocking flags. On a 64-bit target that is `41*N*N + 8*ceil(N*N/64)`
+bytes of buffer capacity: 10,528 B at 16×16 and 42,112 B at 32×32, up from
+4,096 B and 16,384 B for the two transfer buffers alone. This is a **per-worker**
+cost when using `observe_scalar`: a sequential caller can share one scratch
+across lattices. `Forecaster::observe` uses temporary scratch for each call.
 
 `injected` is an `i64` and overflows after about 8.6 × 10⁹ events; with release overflow checks enabled, that overflow panics.
 
 ### V.A. Speed
+
+**Same inputs, different histories.** Start a fresh lattice for
+each of the 50 benchmark streams, or carry one lattice and its running bounds
+through all 10,000 observations. At 32×32 the first workload takes 33,313 settle
+passes, the second 11,214. The counts are identical before and after optimization.
+The difference in timing comes from the work per pass and per event, not an
+earlier stopping rule.
+
+Median **ns/event**, `e4b5c9e` → optimized, with the throughput ratio in
+parentheses. Lower times are better. Both paths use structural prediction and
+`check = false`; scalar includes normalization and reuses `PD0Scratch`, while
+`observe` also computes the second forecast and diagnostics.
+
+| Side | Stream | `observe_scalar` | `Forecaster::observe` |
+|---:|:---|---:|---:|
+| 4 | 50 × 200 | 2,706 → 1,294 (2.09×) | 3,208 → 1,907 (1.68×) |
+| 4 | 1 × 10,000 | 2,493 → 1,168 (2.13×) | 2,966 → 1,808 (1.64×) |
+| 8 | 50 × 200 | 6,835 → 4,022 (1.70×) | 7,863 → 5,104 (1.54×) |
+| 8 | 1 × 10,000 | 6,083 → 3,439 (1.77×) | 7,090 → 4,402 (1.61×) |
+| 16 | 50 × 200 | 27,593 → 19,923 (1.38×) | 30,818 → 22,625 (1.36×) |
+| 16 | 1 × 10,000 | 18,746 → 11,584 (1.62×) | 21,485 → 14,016 (1.53×) |
+| 32 | 50 × 200 | 141,291 → 115,059 (1.23×) | 149,181 → 126,218 (1.18×) |
+| 32 | 1 × 10,000 | 69,062 → 48,848 (1.41×) | 80,609 → 53,826 (1.50×) |
+
+Run the [timing test](tests/invariants.rs) with:
+
+```text
+cargo test --release --test invariants event_throughput -- --ignored --nocapture
+```
+
+Each entry is the median of five run means, alternating which build ran first.
+Both builds used the same timing test, `changepoint_env` seeds 100–149, one
+thread, rustc 1.99.1 on `x86_64-pc-windows-msvc`, Intel Core i5-8400T. Timing
+includes model initialization, not stream generation or scalar scratch reservation.
+These are throughput measurements, not bounds on a single event's latency.
+
+### V.B. What the lattice can skip
+
+**An empty cell cannot receive from a weaker one.** A full anchor cannot
+donate, accept more mass or lose its status during settling. Those two facts
+let the [settling loop](src/lib.rs) rule out work for the entire event after
+erosion. An anchor eroded all the way to zero is still a candidate: admission
+has to demote it.
+
+Mass, pressure, receptivity and flags already occupy separate contiguous arrays
+(structure of arrays). The loop now packs the candidates into one bit per cell.
+Counting trailing zeros locates the next cell; `bits &= bits - 1` removes it
+from the scan. Visiting low bits first preserves the original admission order.
+Full anchors still participate as neighbors. Their incoming shares go straight
+to the reservoir. Other transfers accumulate separately, so the mass array
+itself serves as the snapshot without a copy on every pass.
+
+Two other places exploit repetition without changing floating-point arithmetic:
+
+- **Pressure.** The stimulus repeats down each column. Sum the whole grid in
+  the original order, but divide and rank only one row. If several columns tie
+  at the last fractional share, award the remaining quanta across those
+  columns in row-major order. Simply copying one row of rounded shares would
+  break conservation.
+- **Readout.** Compute each supported weight once and feed two independent
+  compensated sums, one for `weight * μ` and one for `weight`. Each retains
+  its own rounding check and exact `fsum` fallback. No support-index, square
+  or weight vectors are needed for prediction.
+
+### V.C. Earlier measurements
 
 Historical measurements, not a current latency guarantee: mean time per
 `Forecaster::observe(x, false)` with `use_d = true`, over 20,000 events of a noisy

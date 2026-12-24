@@ -361,8 +361,9 @@ fn fast_allocations_match_sorted_largest_remainder() {
 
 #[test]
 fn scalar_steps_match_structural_forecaster_with_shared_scratch() {
-    let mut scratch = pd0::PD0Scratch::default();
-    for side in [4, 16, 3] {
+    let mut scratch = pd0::PD0Scratch::with_capacity(16 * 16);
+    let allocated = scratch.allocated_bytes();
+    for side in [4, 16, 3, 9] {
         let mut full = Forecaster::new(side, true).unwrap();
         let mut scalar = PD0Lattice::new(side).unwrap();
         let mut bounds = None;
@@ -377,6 +378,7 @@ fn scalar_steps_match_structural_forecaster_with_shared_scratch() {
             assert_eq!(u.to_bits(), expected.u.to_bits());
             assert_eq!(hat.to_bits(), expected.u_hat.to_bits());
             hat = scalar.observe_scalar(u, hat, true, &mut scratch).unwrap();
+            assert_eq!(scratch.allocated_bytes(), allocated);
             bounds = Some(next);
             assert_eq!(
                 full_state_fingerprint(&scalar),
@@ -388,6 +390,45 @@ fn scalar_steps_match_structural_forecaster_with_shared_scratch() {
             );
         }
     }
+}
+
+#[test]
+fn repeated_stimulus_rows_match_cell_order_pressure() {
+    for side in [2, 3, 8, 9, 17, 32] {
+        for parity in [0, 1] {
+            let mut lattice = PD0Lattice::new(side).unwrap();
+            let raw = internals::raw_mut(&mut lattice);
+            for i in 0..side * side {
+                if (i / side + i % side) % 2 == parity {
+                    raw.anchor[i] = true;
+                    raw.d[i] = Q;
+                    raw.pi[i] = Q / 2;
+                    *raw.injected += Q;
+                }
+            }
+            for u in [0.0, 0.25, 0.5, 1.0, 1.0 / (side - 1) as f64] {
+                let mut expected = lattice.clone();
+                let shares = numeric::allocate_f64(Q, &lattice.stimulus(u));
+                internals::update_pressure(&mut expected, &shares);
+                let mut actual = lattice.clone();
+                internals::step_event_observed(&mut actual, u, Some(u), true, &mut |m| {
+                    assert_eq!(m.pressure(), expected.pressure(), "side={side}, u={u}");
+                })
+                .unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn settling_demotes_a_fully_eroded_anchor_in_a_partial_mask_word() {
+    let (mut m, i) = seeded_anchor(9, Some(64));
+    internals::raw_mut(&mut m).pi[i] = 3 * Q;
+    m.step_event(m.mu()[i], Some(m.mu()[i]), true).unwrap();
+    assert_eq!(m.d()[i], 0);
+    assert!(!m.anchors()[i]);
+    assert!(!m.unlocked()[i]);
+    assert_eq!(m.pressure()[i], 0);
 }
 
 #[test]
@@ -1698,6 +1739,50 @@ fn benchmark_50_seed_golden_tables() {
         println!("counts actual={counts:?}, expected={expected_counts:?}");
         if REFERENCE_PLATFORM {
             assert_eq!(counts, expected_counts);
+        }
+    }
+}
+
+#[test]
+#[ignore = "single-threaded release timing, not a correctness threshold"]
+fn event_throughput() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let streams: Vec<_> = (100..150).map(|seed| changepoint_env(seed).0).collect();
+    let continuous: Vec<_> = streams.iter().flatten().copied().collect();
+    for side in [4, 8, 16, 32] {
+        for (name, inputs) in [
+            ("short", &streams[..]),
+            ("long", std::slice::from_ref(&continuous)),
+        ] {
+            for scalar in [true, false] {
+                let mut scratch = pd0::PD0Scratch::with_capacity(side * side);
+                let mut passes = 0;
+                let start = Instant::now();
+                for xs in inputs {
+                    if scalar {
+                        let mut m = PD0Lattice::new(side).unwrap();
+                        let mut bounds = None;
+                        let mut hat = m.readout(true).unwrap();
+                        for &x in xs {
+                            let (u, next) = pd0::normalize(x, bounds).unwrap();
+                            bounds = Some(next);
+                            hat = m.observe_scalar(u, hat, false, &mut scratch).unwrap();
+                        }
+                        black_box(hat);
+                        passes += m.total_settle();
+                    } else {
+                        let mut f = Forecaster::new(side, true).unwrap();
+                        for &x in xs {
+                            black_box(f.observe(x, false).unwrap());
+                        }
+                        passes += f.lattice().total_settle();
+                    }
+                }
+                let ns = start.elapsed().as_nanos() / continuous.len() as u128;
+                println!("side={side} {name} scalar={scalar} ns/event={ns} passes={passes}");
+            }
         }
     }
 }
