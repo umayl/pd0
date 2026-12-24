@@ -135,7 +135,7 @@ The settled checks require full anchors and empty defended moats. The mass balan
 sum(D) + reservoir == injected == Q * events
 ```
 
-Only injection adds new mass. The other transfers move existing quanta between cells and the reservoir. In particular, surprise changes where mass is offered, not how much enters the system. The settle counters record the number of passes in the latest event and across all events without storing the event history.
+Only injection adds new mass. The other transfers move existing quanta between cells and the reservoir. In particular, surprise changes where mass is offered, not how much enters the system. The settle counters record the number of passes in the latest event and across all events without storing the event history. See the [formal proofs](#vii-formal-proofs) for why the balance holds and why settling ends.
 
 ### II.C. Reading the lattice
 
@@ -288,7 +288,121 @@ not isolate the effect of that change or bound worst-case latency.
 - The surprise bonus can exceed an individual cell's capacity; overflow is returned to the reservoir during the same event.
 - `step_event` defaults `u_hat` to `readout(true)`, even when a caller otherwise uses `use_d = false`.
 
-## VII. Reproducing the reference
+## VII. Formal proofs
+
+These results follow from the [update rules](src/lib.rs) for a lattice started
+by its constructor. They assume valid inputs and exact arithmetic without
+overflow. They are not machine-checked proofs of the Rust implementation or
+claims about forecasting accuracy.
+
+### VII.A. Where the mass goes
+
+**Claim.** Write $M=\sum_i D_i$ for cell mass and $B$ for reservoir mass.
+Injection adds exactly $Q$ to $M+B$; every later phase leaves it unchanged.
+After $t$ events, $M+B=tQ$, with $0\le D_i\le Q$ and $B\ge 0$.
+
+**Proof.** Start with $M=B=0$. In injection, let $b$ be the bonus drawn from the
+reservoir (zero if no cell gets it), and $a$ the total accepted into cells
+after blocking and clipping. The cells gain $a$. The reservoir first loses
+$b$, then gains $Q+b-a$. Thus
+
+$$
+\Delta(M+B) = a-b+(Q+b-a) = Q.
+$$
+
+The bonus is at most $B$, and the accepted mass is at most the $Q+b$ offered.
+Each cell accepts at most its spare capacity. Erosion and moat draining debit
+only existing cell mass and credit the same amount to the reservoir. In
+siphoning, each donor gives up at most its snapshot mass. The integer split
+floors each share and distributes the remaining quanta, so the shares sum to
+the amount removed. Each recipient accepts at most its snapshot headroom;
+the reservoir gets the rest. Curiosity changes only receptivity. This
+preserves the bounds in every phase and gives the balance by induction.
+
+### VII.B. Full anchors and empty moats
+
+**Claim.** After settling, all anchors are full, none share an edge, and
+every defended neighbor is empty. On an $N\times N$ lattice there can be
+at most $\lceil N^2/2\rceil$ anchors.
+
+**Proof.** The lattice starts with no anchors. Injection, erosion and siphoning
+do not change anchor flags. Admission first removes underfull anchors and
+then adds only full cells with no current anchor neighbor. Checking each
+insertion against the flags left by earlier insertions preserves
+nonadjacency. Admission finally drains defended neighbors, all of which are
+non-anchors. Curiosity changes neither the flags nor the masses.
+
+Traverse the grid row by row, reversing direction on alternate rows. Every
+consecutive pair shares an edge, including across row boundaries. Pair off
+consecutive cells along that path; each pair can hold at most one anchor,
+as can the single leftover cell when $N$ is odd. This gives the bound.
+The mass budget in VII.A also gives at most $t$ anchors after $t$ events,
+since each one holds $Q$.
+
+### VII.C. Why settling ends
+
+**Claim.** A settling loop reaches a pass with no mass movement in finitely
+many passes.
+
+**Proof.** Order states by the pair $(B,\sum_i D_i^2)$, comparing reservoir
+mass first. During settling, nothing withdraws from the reservoir. If a
+pass rejects any siphoned mass or drains a moat, $B$ strictly increases.
+
+Otherwise all transfers stay in the cells. Write $d_i$ for each cell's
+snapshot mass, $f_{ji}$ for quanta sent from $j$ to $i$, and $\delta_i$ for
+the net change at $i$. A positive transfer requires $d_i>d_j$, even if a
+cell both sends and receives in the same pass. If any mass moves, then
+
+$$
+\sum_i (d_i+\delta_i)^2-\sum_i d_i^2
+=2\sum_{j\to i} f_{ji}(d_i-d_j)+\sum_i\delta_i^2>0.
+$$
+
+So every pass that moves mass strictly increases the pair. Both entries are
+bounded integers: by $tQ$ for $B$ and by $N^2Q^2$ for the sum of squares.
+The loop therefore cannot keep moving mass forever. This is a termination
+argument, not a practical latency bound.
+
+### VII.D. When a locked anchor unlocks
+
+**Claim.** Start with a full locked anchor at pressure $p<Q$ and repeat a
+fixed normalized input. Let $\Delta$ be the strongest horizontal neighbor's
+integer stimulus share minus the anchor's own share. If $\Delta\le 0$, the
+anchor stays locked. If $\Delta>0$, it first unlocks during erosion on event
+$\lceil (Q-p)/\Delta\rceil$.
+
+**Proof.** The fixed stimulus gives the same shares on every event,
+independently of the mass offers and the surprise bonus. While locked, the
+anchor updates its pressure to $\max(0,\Pi+\Delta)$ before erosion. If the
+updated pressure is below $Q$, erosion leaves it full. A full cell cannot
+siphon toward a strictly stronger cell, and admission cannot demote it.
+Thus the same update applies until the first threshold crossing.
+For $\Delta\le 0$ pressure never rises. For $\Delta>0$ it reaches
+$p+k\Delta$ on the $k$-th event up to that crossing. Erosion unlocks at
+$\Pi\ge Q$, giving the stated event. Equality unlocks without removing
+mass; unlocking alone does not imply demotion or takeover.
+
+### VII.E. A forecast cannot see its own observation
+
+**Claim.** For two successful runs of the same forecaster configuration
+that agree through event $t-1$, the predictions returned by `observe` agree
+through event $t$, even if the $t$-th inputs differ.
+
+**Proof.** The shared prefix gives the same pre-event lattice and bounds
+$L_{t-1},H_{t-1}$. With bounds present, `observe` forms its prediction from
+the pre-event readout $\hat u_t$:
+
+$$
+\hat x_t=L_{t-1}+\hat u_t(H_{t-1}-L_{t-1}).
+$$
+
+Without bounds, both runs return `None`. The new input extends the bounds
+used to normalize the update, but neither those new bounds nor the new
+lattice are used in the prediction returned for that event. The same
+argument applies to `r_pred`. The diagnostics and the next forecast can
+depend on the new input.
+
+## VIII. Reproducing the reference
 
 Run the Rust suite with `cargo test --release -- --nocapture` to see the measured and expected values. The [invariant suite](tests/invariants.rs) checks conservation, anchor/moat rules, replay of the same stream, and that perturbing an observation cannot change any prediction already made before that value was seen. It also checks the locked README prefix and the exact bytes of all five [reference files](reference/).
 
